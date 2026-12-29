@@ -15,8 +15,18 @@ jobs:
     name: Python service and portable safety tests
     runs-on: windows-latest
     timeout-minutes: 35
+    env:
+      ANTHROPIC_API_KEY: SYNTHETIC_TEST_KEY
+      ANTHROPIC_BASE_URL: http://provider.invalid
+      ANTHROPIC_MODEL: synthetic-model
     steps:
       - uses: actions/checkout@v4
+      - name: Preserve exact bytes of hash-locked offline assets
+        shell: pwsh
+        run: |
+          git config core.autocrlf false
+          git config core.eol lf
+          git reset --hard HEAD
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -35,11 +45,35 @@ jobs:
           foreach ($path in @("SECURITY.md", "CODEOWNERS", "CHANGELOG.md")) {
             if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing governance file: $path" }
           }
-      - name: Run credential-free service and packaging regressions
+      - name: App safety tests with synthetic provider configuration
         shell: pwsh
         run: |
-          python -m unittest -v test_app_safety test_health_smoke test_offline_assets test_portable_foundation test_runtime_completion test_server_release_safety test_service test_source_launcher_batch
+          python -m unittest -v test_app_safety
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Health and offline asset integrity tests
+        shell: pwsh
+        run: |
+          python -m unittest -v test_health_smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest -v test_offline_assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Portable, runtime and source-launcher tests
+        shell: pwsh
+        run: |
+          python -m unittest -v test_portable_foundation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest -v test_runtime_completion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest -v test_source_launcher_batch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Release-safety audit in a fresh process
+        shell: pwsh
+        run: |
+          python -m unittest -v test_server_release_safety
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Security and packaging test suites
+        shell: pwsh
+        run: |
           python -m unittest discover -s tests -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s packaging -p "test_*.py" -v
@@ -54,6 +88,10 @@ jobs:
       - name: Check merge-conflict markers
         shell: pwsh
         run: |
-          $found = git grep -n -E '^(<<<<<<<|=======|>>>>>>>)' -- ':!*.md'
-          if ($LASTEXITCODE -eq 0) { $found; throw "Merge-conflict markers found." }
-          if ($LASTEXITCODE -gt 1) { throw "git grep failed with exit code $LASTEXITCODE" }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $found = @(git grep -n -E '^(<<<<<<< |=======$|>>>>>>> )' -- ':!*.md')
+          $result = $LASTEXITCODE
+          if ($result -eq 0) { $found; exit 1 }
+          if ($result -ne 1) { exit $result }
+          Write-Output "No merge-conflict markers found."
+          exit 0
