@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  service-tests:
+    name: Python service and portable safety tests
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - name: Set up Node.js for offline browser-logic tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pinned test/runtime dependencies
+        run: python -m pip install -r requirements-lock.txt
+      - name: Verify governance files
+        shell: pwsh
+        run: |
+          foreach ($path in @("SECURITY.md", "CODEOWNERS", "CHANGELOG.md")) {
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing governance file: $path" }
+          }
+      - name: Run credential-free service and packaging regressions
+        shell: pwsh
+        run: |
+          python -m unittest -v test_app_safety test_health_smoke test_offline_assets test_portable_foundation test_runtime_completion test_server_release_safety test_service test_source_launcher_batch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s packaging -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check offline browser logic
+        shell: pwsh
+        run: |
+          node test_browser_navigation.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node test_dashboard_logic.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check merge-conflict markers
+        shell: pwsh
+        run: |
+          $found = git grep -n -E '^(<<<<<<<|=======|>>>>>>>)' -- ':!*.md'
+          if ($LASTEXITCODE -eq 0) { $found; throw "Merge-conflict markers found." }
+          if ($LASTEXITCODE -gt 1) { throw "git grep failed with exit code $LASTEXITCODE" }

@@ -1,0 +1,11 @@
+# Default reviewer
+* @48ytw4q7zg-sudo
+
+# Provider credentials, request boundaries and service security
+/app.py @48ytw4q7zg-sudo
+/config.py @48ytw4q7zg-sudo
+/provider_clients.py @48ytw4q7zg-sudo
+/provider_settings.py @48ytw4q7zg-sudo
+/portable_settings.py @48ytw4q7zg-sudo
+/packaging/ @48ytw4q7zg-sudo
+/tests/ @48ytw4q7zg-sudo
