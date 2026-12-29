@@ -1192,12 +1192,12 @@ class ProviderRetryPolicyTests(unittest.TestCase):
             'synthetic-key', 'https://provider.invalid/v1', 'openai_chat',
             max_retries=1, http_client=http,
         )
-        with patch.object(provider_clients.random, 'uniform', return_value=0.37) as jitter, \\
-             patch.object(provider_clients.time, 'sleep') as sleep:
-            result = client.create(
-                model='gpt-4o-mini', max_tokens=64, temperature=0.2,
-                system='synthetic system', messages=[{'role': 'user', 'content': 'synthetic question'}],
-            )
-        self.assertEqual(result.content[0].text, 'synthetic answer')
-        jitter.assert_called_once_with(0.25, 0.5)
-        sleep.assert_called_once_with(0.37)
+        with patch.object(provider_clients.random, 'uniform', return_value=0.37) as jitter:
+            with patch.object(provider_clients.time, 'sleep') as sleep:
+                result = client.create(
+                    model='gpt-4o-mini', max_tokens=64, temperature=0.2,
+                    system='synthetic system', messages=[{'role': 'user', 'content': 'synthetic question'}],
+                )
+                self.assertEqual(result.content[0].text, 'synthetic answer')
+                jitter.assert_called_once_with(0.25, 0.5)
+                sleep.assert_called_once_with(0.37)
