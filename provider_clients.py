@@ -1,6 +1,10 @@
 """Text-only OpenAI protocol adapters with the service's Anthropic-shaped interface."""
+import math
 import os
+import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 
 import anthropic
@@ -28,6 +32,33 @@ def require_final_state(state, allowed):
     """Missing optional markers are compatible; explicit states fail closed."""
     if state is not None and (not isinstance(state, str) or state not in allowed):
         raise IncompleteResponseError()
+
+
+MAX_RETRY_AFTER_SECONDS = 30.0
+
+
+def retry_delay_seconds(response, attempt):
+    """Bound retries, add jitter, and honor a valid upstream Retry-After header."""
+    ceiling = min(0.5 * (2 ** max(0, attempt)), 4.0)
+    if response is not None:
+        raw = response.headers.get('Retry-After')
+        if raw:
+            delay = None
+            try:
+                delay = float(raw.strip())
+            except (TypeError, ValueError):
+                try:
+                    retry_at = parsedate_to_datetime(raw)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    delay = None
+            if delay is not None and math.isfinite(delay) and delay >= 0:
+                # Do not retry earlier than the provider requested. If the wait is
+                # too long for this synchronous service, fail fast instead.
+                return delay if delay <= MAX_RETRY_AFTER_SECONDS else None
+    return random.uniform(ceiling / 2, ceiling)
 
 
 def portable_anthropic_headers(api_key):
@@ -94,8 +125,10 @@ class OpenAICompatibleClient:
                     error = anthropic.APIStatusError(f'Upstream HTTP {response.status_code}',
                                                      response=response, body=None)
                     if attempt < self.max_retries and (response.status_code == 429 or response.status_code >= 500):
-                        time.sleep(min(0.5 * 2 ** attempt, 4))
-                        continue
+                        delay = retry_delay_seconds(response, attempt)
+                        if delay is not None:
+                            time.sleep(delay)
+                            continue
                     raise error
                 data = response.json()
                 if not isinstance(data, dict):
@@ -112,7 +145,7 @@ class OpenAICompatibleClient:
                     raise error from exc
             except ValueError as exc:
                 raise ProviderResponseError(message='Provider returned an invalid response', request=request) from exc
-            time.sleep(min(0.5 * 2 ** attempt, 4))
+            time.sleep(retry_delay_seconds(None, attempt))
         raise anthropic.APIConnectionError(message='Provider request exhausted retries', request=request)
 
     def _extract_text(self, data):
