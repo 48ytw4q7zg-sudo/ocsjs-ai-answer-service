@@ -28,7 +28,7 @@ class ProviderCircuitBreaker:
         self.reset()
 
     def reset(self) -> None:
-        with getattr(self, "_lock", threading.Lock()):
+        with self._lock:
             self._state = "closed"
             self._failures = 0
             self._opened_until = 0.0
