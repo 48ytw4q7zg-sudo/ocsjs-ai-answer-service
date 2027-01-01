@@ -270,6 +270,15 @@ class ServiceHardeningTests(unittest.TestCase):
                     self.assertEqual(response.get_json()['error_code'], 'invalid_question')
         call_ai.assert_not_called()
 
+    def test_json_options_rejects_numeric_scalars_without_calling_ai(self):
+        with patch.object(service, '_call_ai') as call_ai:
+            for value in (123, 12.5, True):
+                with self.subTest(value=value):
+                    response = self.http.post('/api/search', json={'title': 'question', 'options': value})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.get_json()['error_code'], 'invalid_options')
+        call_ai.assert_not_called()
+
     def test_rate_limit_counts_ai_calls_but_not_cache_hits(self):
         service.Config.RATE_LIMIT_PER_MINUTE = 2
         with patch.object(service, '_call_ai', return_value='answer'):
