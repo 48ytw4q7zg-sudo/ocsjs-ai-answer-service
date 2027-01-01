@@ -45,7 +45,9 @@ class BrowserSessionTests(unittest.TestCase):
         self.addCleanup(self.access_patch.stop)
 
     def login(self, **kwargs):
-        return self.client.post("/api/session", json={"token": self.token}, **kwargs)
+        headers = {"X-Access-Token": self.token}
+        headers.update(kwargs.pop("headers", {}))
+        return self.client.post("/api/session", json={}, headers=headers, **kwargs)
 
     def test_session_opens_dashboard_without_query_token(self):
         self.assertEqual(self.client.get("/dashboard").status_code, 403)
@@ -59,12 +61,12 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertEqual(self.client.get("/dashboard").status_code, 200)
 
-    def test_session_accepts_header_token_when_legacy_locations_are_disabled(self):
+    def test_header_auth_works_and_legacy_url_body_tokens_are_rejected_by_default(self):
         with patch.object(self.module.Config, "ALLOW_LEGACY_TOKEN_LOCATIONS", False):
-            self.assertEqual(self.login().status_code, 403)
-            response = self.client.post("/api/session", json={}, headers={"X-Access-Token": self.token})
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(self.client.get("/dashboard").status_code, 200)
+            self.assertEqual(self.login().status_code, 200)
+            legacy_client = self.module.app.test_client()
+            self.assertEqual(legacy_client.get("/api/stats", query_string={"token": self.token}).status_code, 403)
+            self.assertEqual(legacy_client.post("/api/session", json={"token": self.token}).status_code, 403)
 
     def test_session_reads_the_request_body_before_taking_the_runtime_lock(self):
         events = []
@@ -91,7 +93,8 @@ class BrowserSessionTests(unittest.TestCase):
                 return False
 
         body = json.dumps({"token": self.token}).encode("utf-8")
-        with patch.object(self.module, "_runtime_lock", LockSpy()):
+        with patch.object(self.module.Config, "ALLOW_LEGACY_TOKEN_LOCATIONS", True), \
+             patch.object(self.module, "_runtime_lock", LockSpy()):
             response = self.client.post("/api/session", input_stream=Stream(body),
                                         content_type="application/json", content_length=len(body))
         self.assertEqual(response.status_code, 200)
@@ -100,7 +103,7 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertIn("read", events[:events.index("lock")])
 
     def test_wrong_token_cannot_create_session(self):
-        response = self.client.post("/api/session", json={"token": "wrong"})
+        response = self.client.post("/api/session", json={}, headers={"X-Access-Token": "wrong"})
         self.assertEqual(response.status_code, 403)
         self.assertNotIn("Set-Cookie", response.headers)
 
@@ -137,9 +140,10 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Secure", response.headers["Set-Cookie"])
 
-    def test_legacy_explicit_tokens_still_work(self):
+    def test_legacy_explicit_tokens_work_only_when_migration_flag_is_enabled(self):
         self.assertEqual(self.client.get("/api/stats", headers={"X-Access-Token": self.token}).status_code, 200)
-        self.assertEqual(self.client.get("/api/stats", query_string={"token": self.token}).status_code, 200)
+        with patch.object(self.module.Config, "ALLOW_LEGACY_TOKEN_LOCATIONS", True):
+            self.assertEqual(self.client.get("/api/stats", query_string={"token": self.token}).status_code, 200)
 
 
 if __name__ == "__main__":

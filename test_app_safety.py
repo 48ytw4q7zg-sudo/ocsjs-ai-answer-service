@@ -64,8 +64,9 @@ class AppSafetyTests(unittest.TestCase):
         app_module.Config.ACCESS_TOKEN = "expected-token"
 
         missing = app_module.app.test_client().get("/dashboard")
-        exchanged = app_module.app.test_client().get("/dashboard?token=expected-token")
-        allowed = app_module.app.test_client().get("/dashboard?token=expected-token", follow_redirects=True)
+        with patch.object(app_module.Config, "ALLOW_LEGACY_TOKEN_LOCATIONS", True):
+            exchanged = app_module.app.test_client().get("/dashboard?token=expected-token")
+            allowed = app_module.app.test_client().get("/dashboard?token=expected-token", follow_redirects=True)
 
         self.assertEqual(missing.status_code, 403)
         # 网址中的令牌换成会话 cookie 后跳转到不带令牌的地址。

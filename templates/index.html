@@ -130,17 +130,18 @@
             try {
                 await Promise.race([
                     (async () => {
-                        // 令牌放在 X-Access-Token 请求头，关闭旧写法（ALLOW_LEGACY_TOKEN_LOCATIONS=false）后仍可用；
-                        // 只有请求头装不下的非 ASCII 令牌才退回请求体
-                        const token = (accessInput.value || '').trim();  // 服务端也会去掉首尾空白；先去掉才能放进请求头
-                        const headerSafe = /^[!-~](?:[ -~]*[!-~])?$/.test(token);
+                        // 令牌只通过请求头发送；非 ASCII 令牌直接拒绝，绝不落入请求体或 URL。
+                        const token = (accessInput.value || '').trim();
+                        if (token && !/^[!-~](?:[ -~]*[!-~])?$/.test(token)) {
+                            throw new Error('访问令牌必须为可见 ASCII 字符，请勿使用非 ASCII 字符。');
+                        }
                         const headers = {'Content-Type': 'application/json'};
-                        if (token && headerSafe) headers['X-Access-Token'] = token;
+                        if (token) headers['X-Access-Token'] = token;
                         const response = await fetch('/api/session', {
                             method: 'POST', credentials: 'same-origin',
                             headers,
                             signal: controller.signal,
-                            body: JSON.stringify(token && !headerSafe ? {token} : {})
+                            body: JSON.stringify({})
                         });
                         const data = await response.json();
                         if (!response.ok || data.code !== 1) throw new Error(data.msg || '无法建立浏览器会话');
@@ -183,12 +184,14 @@
             const timeout = setTimeout(() => controller.abort(), 120000);
 
             try {
-                // 令牌走请求头，不与题目放在同一个 JSON 里；非 ASCII 令牌无法放进请求头时才回退到请求体。
-                const token = (accessInput.value || '').trim();  // 服务端也会去掉首尾空白；先去掉才能放进请求头
+                // 令牌只通过请求头发送，绝不放入题目请求体。
+                const token = (accessInput.value || '').trim();
+                if (token && !/^[!-~](?:[ -~]*[!-~])?$/.test(token)) {
+                    throw new Error('访问令牌必须为可见 ASCII 字符，请勿使用非 ASCII 字符。');
+                }
                 const headers = {'Content-Type': 'application/json'};
+                if (token) headers['X-Access-Token'] = token;
                 const payload = {title: question, type: questionType || undefined, options: options || undefined};
-                if (token && /^[!-~](?:[ -~]*[!-~])?$/.test(token)) headers['X-Access-Token'] = token;
-                else if (token) payload.token = token;
                 const response = await fetch('/api/search', {
                     method: 'POST',
                     headers,
