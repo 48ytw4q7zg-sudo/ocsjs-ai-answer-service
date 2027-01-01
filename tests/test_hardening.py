@@ -1130,6 +1130,22 @@ class ServiceHardeningTests(unittest.TestCase):
         self.assertIn("'provider_resilience'", spec)
 
 
+    def test_anthropic_client_build_uses_sdk_httpx2_transport_with_request_budget_hook(self):
+        service.Config.API_PROTOCOL = "anthropic"
+        transport = Mock()
+        built_client = object()
+        with patch.object(service.anthropic, "DefaultHttpxClient", return_value=transport) as factory, \\
+                patch.object(service.anthropic, "Anthropic", return_value=built_client) as constructor:
+            result = service.build_ai_client()
+
+        self.assertIs(result, built_client)
+        kwargs = factory.call_args.kwargs
+        self.assertIs(kwargs["trust_env"], False)
+        self.assertIn("request", kwargs["event_hooks"])
+        self.assertIs(kwargs["event_hooks"]["request"][0], service._provider_http_request_budget_hook)
+        self.assertIs(constructor.call_args.kwargs["http_client"], transport)
+
+
 class ConfigurationHelpersTests(unittest.TestCase):
     def test_ccswitch_strict_mode_distinguishes_unreadable_settings(self):
         with tempfile.TemporaryDirectory() as folder:
