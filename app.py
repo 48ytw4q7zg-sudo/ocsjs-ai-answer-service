@@ -19,6 +19,7 @@ import re
 import ssl
 import uuid
 import anthropic
+import httpx
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 from urllib.parse import urlsplit
@@ -98,7 +99,7 @@ def _search_inflight_key(question: str, question_type: str, options: str) -> str
     # Share only requests that target the same provider/model/prompt version and
     # exactly the same normalized question data.
     payload = json.dumps(
-        [Config.ANTHROPIC_BASE_URL, Config.ANTHROPIC_MODEL, PROMPT_VERSION,
+        [Config.ANTHROPIC_BASE_URL, Config.ANTHROPIC_MODEL, Config.API_PROTOCOL, PROMPT_VERSION,
          question, question_type, options],
         ensure_ascii=False,
         separators=(',', ':'),
@@ -161,6 +162,26 @@ provider_breaker = ProviderCircuitBreaker(
     Config.PROVIDER_CIRCUIT_RECOVERY_SECONDS,
 )
 daily_ai_budget = DailyAiCallBudget(db_path=Path(Config.LOG_DIR) / "daily-ai-budget.sqlite3")
+_provider_budget_state = threading.local()
+
+
+def _provider_http_request_budget_hook(_request):
+    """Count each physical HTTP attempt, including retries performed inside SDK clients."""
+    if getattr(_provider_budget_state, "initial_attempt_prepaid", False):
+        _provider_budget_state.initial_attempt_prepaid = False
+        return
+    daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
+    metrics.incr("ai_calls")
+
+
+def _new_provider_http_client():
+    import certifi
+    return httpx.Client(
+        timeout=Config.API_TIMEOUT,
+        verify=certifi.where(),
+        trust_env=False,
+        event_hooks={"request": [_provider_http_request_budget_hook]},
+    )
 # The coordination database must live on storage shared by all worker processes.
 shared_request_coordinator = PersistentRequestCoordinator(
     db_path=Path(Config.LOG_DIR) / "request-coordination.sqlite3"
@@ -831,8 +852,9 @@ def _call_ai(prompt: str, max_tokens=None):
                 current_prompt = prompt
             current_temperature = _temperature_for(question_type, attempt, base_temperature)
             provider_breaker.before_call()
-            daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
+                    daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
             metrics.incr('ai_calls')
+            _provider_budget_state.initial_attempt_prepaid = True
             with _client_lease() as (active_client, active_model):
                 create_message = active_client.messages.create
                 parameters = inspect.signature(create_message).parameters
@@ -849,6 +871,10 @@ def _call_ai(prompt: str, max_tokens=None):
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                     # anthropic SDK 对 200 但正文为空、被截断或不是 JSON 的响应直接抛解码错误：按“无法解析”报 502，不重试
                     raise ProviderResponseError(message='Provider returned an invalid response', request=None) from exc
+                finally:
+                    # The first physical HTTP request was prepaid above. Any SDK-level
+                    # retry sees this flag cleared and must acquire its own budget unit.
+                    _provider_budget_state.initial_attempt_prepaid = False
                 # A valid HTTP/API response proves the provider is reachable even
                 # when its answer is empty and needs the existing simplified retry.
                 provider_breaker.record_success()
@@ -865,18 +891,31 @@ def _call_ai(prompt: str, max_tokens=None):
             raise
         except IncompleteResponseError:
             metrics.record_ai_failure('incomplete')
+            provider_breaker.cancel_probe()
             raise
         except (anthropic.APIStatusError, anthropic.APITimeoutError, anthropic.APIConnectionError,
                 anthropic.APIResponseValidationError) as exc:
             status = _safe_http_status(exc)
-            if isinstance(exc, (anthropic.APITimeoutError, anthropic.APIConnectionError)) or status == 429 or (status is not None and status >= 500):
+            transient = (
+                (isinstance(exc, (anthropic.APITimeoutError, anthropic.APIConnectionError))
+                 and not isinstance(exc, ProviderResponseError))
+                or status in (408, 429)
+                or (status is not None and status >= 500)
+            )
+            if transient:
                 provider_breaker.record_failure()
+            else:
+                provider_breaker.cancel_probe()
             category = _classify_api_error(exc)
             metrics.record_ai_failure(category)
             logger.warning("API call failed (attempt=%s, type=%s, status=%s, category=%s)",
                            attempt + 1, type(exc).__name__, _safe_http_status(exc), category)
             if attempt == 1 or category in _FAIL_FAST_CATEGORIES:
                 raise
+        except Exception:
+            # Any unexpected non-transient exit must release a reserved half-open probe.
+            provider_breaker.cancel_probe()
+            raise
         if attempt == 0:
             logger.warning("第 1 次调用无有效文本，1 秒后重试...")
             time.sleep(1)
@@ -1447,7 +1486,7 @@ def build_openapi_document():
         'question_too_long', 'options_too_large', 'invalid_options', 'payload_too_large', 'rate_limited', 'runtime_unavailable',
         'no_answer', 'uncertain_answer', 'incomplete_response', 'upstream_auth', 'upstream_rate_limited',
         'upstream_error', 'upstream_timeout', 'upstream_unreachable', 'upstream_invalid_response', 'internal_error',
-        'reload_failed', 'cache_disabled',
+        'reload_failed', 'cache_disabled', 'provider_circuit_open', 'daily_ai_budget_exhausted', 'provider_busy',
     ]
     alias_note = '同义字段按列出的顺序取第一个非空值；响应头 X-Question-Field 回显实际采用的题目字段名。'
     search_parameters = [
@@ -1467,7 +1506,7 @@ def build_openapi_document():
         '400': json_response('Error', '参数错误'),
         '403': json_response('Error', '令牌无效；未设置令牌时来自非本机地址、Host 不是本机名、经代理转发或被其它网站嵌入触发'),
         '413': json_response('Error', '请求体过大'),
-        '429': json_response('Error', '触发每分钟调用上限，响应头 Retry-After 给出等待秒数'),
+        '429': json_response('Error', '触发每分钟调用上限或 UTC 每日上游调用预算，响应头 Retry-After 给出等待秒数'),
         '500': json_response('Error', '服务内部错误'),
         '502': json_response('Error', '无法连接 AI 服务，或上游返回了无法解析的响应'),
         '503': json_response('Error', 'AI 运行时未就绪、上游错误/鉴权失败、回答未完成或无有效答案'),
