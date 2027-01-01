@@ -821,7 +821,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 429)
         self.assertEqual(second.get_json()['error_code'], 'daily_ai_budget_exhausted')
-        self.assertEqual(second.headers['Retry-After'], str(second.get_json().get('retry_after', '')) if second.get_json().get('retry_after') else second.headers['Retry-After'])
+        self.assertGreater(int(second.headers['Retry-After']), 0)
 
     def test_rate_limiter_sliding_window(self):
         limiter = RateLimiter()
