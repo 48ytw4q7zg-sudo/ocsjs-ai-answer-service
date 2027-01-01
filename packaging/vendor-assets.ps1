@@ -51,6 +51,21 @@ function Assert-Bytes {
     }
 }
 
+function Replace-FileAtomically {
+    param([string]$Source, [string]$Destination)
+    $directory = [System.IO.Path]::GetDirectoryName($Destination)
+    $backup = Join-Path $directory ('.vendor-backup-' + [Guid]::NewGuid().ToString('N') + '.bak')
+    try {
+        # File.Replace requires a non-empty backup path on current .NET runtimes.
+        [System.IO.File]::Replace($Source, $Destination, $backup)
+    }
+    finally {
+        if ([System.IO.File]::Exists($backup)) {
+            [System.IO.File]::Delete($backup)
+        }
+    }
+}
+
 function Get-DownloadBytes {
     param([string]$Url)
     $uri = [Uri]$Url
@@ -216,7 +231,7 @@ foreach ($item in $pending) {
     try {
         [System.IO.File]::WriteAllBytes($temporary, $item.Bytes)
         if ([System.IO.File]::Exists($destination)) {
-            [System.IO.File]::Replace($temporary, $destination, $null)
+            Replace-FileAtomically -Source $temporary -Destination $destination
         }
         else {
             [System.IO.File]::Move($temporary, $destination)
