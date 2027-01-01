@@ -98,6 +98,8 @@ class ServiceHardeningTests(unittest.TestCase):
         self.runtime = service.client, service.cache, service._runtime_init_error
         self.breaker = service.provider_breaker
         self.daily_budget = service.daily_ai_budget
+        self.provider_slots = service._provider_slots
+        service._provider_slots = threading.BoundedSemaphore(service.Config.MAX_CONCURRENT_PROVIDER_CALLS)
         service.daily_ai_budget = DailyAiCallBudget()
         self.records = list(service.qa_records)
         service.Config.ACCESS_TOKEN = None
@@ -116,6 +118,7 @@ class ServiceHardeningTests(unittest.TestCase):
         service.client, service.cache, service._runtime_init_error = self.runtime
         service.provider_breaker = self.breaker
         service.daily_ai_budget = self.daily_budget
+        service._provider_slots = self.provider_slots
         service.qa_records.clear()
         service.qa_records.extend(self.records)
         service.rate_limiter.reset()
@@ -584,6 +587,58 @@ class ServiceHardeningTests(unittest.TestCase):
         self.assertTrue(response.get_json()['success'])
         self.assertEqual(response.get_json()['model'], 'new-runtime-model')
         self.assertIs(service.client, replacement_client)
+
+    def test_distinct_questions_are_rejected_when_provider_concurrency_budget_is_full(self):
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        calls = []
+
+        def slow_provider(prompt):
+            calls.append(str(prompt))
+            if len(calls) == 1:
+                provider_started.set()
+                if not release_provider.wait(5):
+                    raise AssertionError("test did not release the synthetic provider")
+            return "B"
+
+        def send_request(question, target):
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': question,
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                target.append(response)
+
+        service._provider_slots = threading.BoundedSemaphore(1)
+        leader_responses = []
+        with patch.object(service, '_call_ai', side_effect=slow_provider):
+            leader = threading.Thread(
+                target=send_request, args=('provider concurrency leader', leader_responses))
+            leader.start()
+            self.assertTrue(provider_started.wait(2))
+
+            busy_responses = []
+            send_request('provider concurrency overflow', busy_responses)
+            self.assertEqual(busy_responses[0].status_code, 503)
+            self.assertEqual(busy_responses[0].get_json()['error_code'], 'provider_busy')
+            self.assertEqual(busy_responses[0].headers['Retry-After'], '1')
+            self.assertEqual(len(calls), 1, "the rejected request must not call the Provider")
+
+            release_provider.set()
+            leader.join(5)
+            self.assertFalse(leader.is_alive())
+            self.assertEqual(leader_responses[0].status_code, 200)
+
+            followup = []
+            send_request('provider concurrency after release', followup)
+            self.assertEqual(followup[0].status_code, 200)
+            self.assertEqual(len(calls), 2)
+
+        self.assertEqual(service._search_inflight, {})
+        self.assertTrue(service._provider_slots.acquire(blocking=False),
+                        "the leader must release its slot on teardown")
+        service._provider_slots.release()
 
     def test_rate_limit_counts_ai_calls_but_not_cache_hits(self):
         service.Config.RATE_LIMIT_PER_MINUTE = 2

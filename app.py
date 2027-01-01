@@ -114,8 +114,11 @@ def _release_search_inflight(_error=None):
     with _search_inflight_lock:
         if _search_inflight.get(key) is state:
             del _search_inflight[key]
-    # Followers wake only after the leader's final response path has completed.
-    state['event'].set()
+        release_slot = bool(state.pop('slot_acquired', False))
+        # Followers wake only after the leader's final response path has completed.
+        state['event'].set()
+    if release_slot:
+        _provider_slots.release()
 
 _BROWSER_SESSION_SECONDS = 3600
 _browser_session_secret = secrets.token_bytes(32)
@@ -125,6 +128,9 @@ _runtime_lock = threading.RLock()
 _records_lock = threading.Lock()
 _search_inflight_lock = threading.Lock()
 _search_inflight = {}
+# Bounded local backpressure: in a multi-worker deployment each worker owns its
+# own slots; use a shared queue/semaphore if a deployment-wide cap is required.
+_provider_slots = threading.BoundedSemaphore(Config.MAX_CONCURRENT_PROVIDER_CALLS)
 _SEARCH_INFLIGHT_WAIT_SECONDS = 120.0
 cache = None
 client = None
@@ -986,8 +992,21 @@ def _search(t_start):
         with _search_inflight_lock:
             flight = _search_inflight.get(flight_key)
             if flight is None:
-                flight = {'event': threading.Event(), 'answer': None, 'waiters': 0}
+                # Do not let distinct cache-miss questions create an unbounded
+                # number of billable Provider calls. Identical requests still join
+                # their existing flight without consuming another slot.
+                if not _provider_slots.acquire(blocking=False):
+                    metrics.incr('provider_concurrency_rejected')
+                    response = app.make_response(_error_response(
+                        'AI 请求队列已满，请稍后重试', 503, 'provider_busy'))
+                    response.headers['Retry-After'] = '1'
+                    return response
+                flight = {
+                    'event': threading.Event(), 'answer': None, 'waiters': 0,
+                    'slot_acquired': True,
+                }
                 _search_inflight[flight_key] = flight
+                g._search_inflight_token = (flight_key, flight)
                 is_flight_leader = True
             else:
                 flight['waiters'] += 1
@@ -1008,9 +1027,8 @@ def _search(t_start):
             payload['coalesced'] = True
             return jsonify(payload)
 
-        # Flask's teardown hook removes this exact flight and wakes followers on
-        # every return/exception path, including provider errors and client aborts.
-        g._search_inflight_token = (flight_key, flight)
+        # Flask's teardown hook releases this exact flight and its provider slot
+        # on every return/exception path, including provider errors and client aborts.
 
         allowed, retry_after = rate_limiter.acquire(_client_key(request), Config.RATE_LIMIT_PER_MINUTE)
         if not allowed:

@@ -294,6 +294,8 @@ class Config:
     RATE_LIMIT_PER_MINUTE = _env_int("RATE_LIMIT_PER_MINUTE", 60, min_value=0, max_value=100000)
     # 每 UTC 日允许的上游 AI 调用尝试数（包含重试）；0 表示不设日上限。
     MAX_DAILY_AI_CALLS = _env_int("MAX_DAILY_AI_CALLS", 0, min_value=0, max_value=1000000)
+    # Per-process cap for distinct in-flight Provider requests; same-question callers coalesce.
+    MAX_CONCURRENT_PROVIDER_CALLS = _env_int("MAX_CONCURRENT_PROVIDER_CALLS", 8, min_value=1, max_value=256)
     CCSWITCH_ENABLED = _ccswitch_enabled()
     # 兼容旧写法：允许把令牌放在网址（?token=）或请求体里；OCS 配置改用 headers 后建议设为 false。
     ALLOW_LEGACY_TOKEN_LOCATIONS = _env_bool("ALLOW_LEGACY_TOKEN_LOCATIONS", True)
