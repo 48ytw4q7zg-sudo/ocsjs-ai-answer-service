@@ -29,6 +29,7 @@ from pathlib import Path
 import threading
 from contextlib import contextmanager
 import sys
+import os
 from html import escape
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -754,9 +755,9 @@ def _first_non_empty_value(values, *keys):
 def build_ai_client():
     if not Config.ANTHROPIC_API_KEY:
         raise ValueError('未配置 AI API 密钥')
-    http_client = _new_provider_http_client()
     if Config.API_PROTOCOL != 'anthropic':
         from provider_clients import OpenAICompatibleClient
+        http_client = _new_provider_http_client()
         try:
             return OpenAICompatibleClient(
                 api_key=Config.ANTHROPIC_API_KEY, base_url=Config.ANTHROPIC_BASE_URL,
@@ -767,6 +768,16 @@ def build_ai_client():
         except Exception:
             http_client.close()
             raise
+
+    # Anthropic 1.4 uses its httpx2 transport internally; passing a standard
+    # httpx.Client is explicitly rejected by the SDK. Keep the request hook but
+    # construct the transport through the SDK-supported client factory.
+    import certifi
+    http_client = anthropic.DefaultHttpxClient(
+        verify=ssl.create_default_context(cafile=certifi.where()),
+        trust_env=False,
+        event_hooks={"request": [_provider_http_request_budget_hook]},
+    )
     extra = {'http_client': http_client}
     if Config.IS_PORTABLE:
         # Explicit auth and public header omissions are per-client settings;
