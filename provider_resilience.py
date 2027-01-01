@@ -1,10 +1,13 @@
-"""Provider circuit breaking and conservative daily request-budget controls."""
+"""Provider circuit breaking and persistent UTC daily request-budget controls."""
 from __future__ import annotations
 
 import math
+import os
+import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 
 class CircuitOpenError(RuntimeError):
@@ -89,15 +92,26 @@ class DailyCallLimitExceeded(RuntimeError):
 
 
 class DailyAiCallBudget:
-    """Counts actual upstream attempts by UTC day; limit=0 keeps tracking without blocking."""
+    """Counts upstream attempts by UTC day.
 
-    def __init__(self, clock=time.time):
+    Supplying db_path makes the counter durable and safe across threads/processes:
+    BEGIN IMMEDIATE serializes each read-check-increment transaction. A storage
+    error is intentionally propagated so callers fail closed before spending.
+    Without db_path, the lightweight in-memory mode remains available for tests.
+    """
+
+    def __init__(self, clock=time.time, db_path=None):
         self._clock = clock
         self._lock = threading.Lock()
         self._day = None
         self._calls = 0
+        self._db_path = Path(db_path).expanduser().resolve() if db_path is not None else None
+        self._db_ready = False
 
     def reset(self) -> None:
+        """Reset only an in-memory test counter; durable quotas cannot be cleared implicitly."""
+        if self._db_path is not None:
+            raise RuntimeError("A persistent daily AI budget cannot be reset through the runtime API")
         with self._lock:
             self._day = None
             self._calls = 0
@@ -108,27 +122,114 @@ class DailyAiCallBudget:
         next_midnight = datetime.combine(current.date() + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
         return current.date().isoformat(), max(1, math.ceil(next_midnight.timestamp() - now))
 
+    def _ensure_database(self) -> None:
+        if self._db_path is None or self._db_ready:
+            return
+        with self._lock:
+            if self._db_ready:
+                return
+            self._db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            connection = sqlite3.connect(str(self._db_path), timeout=15.0, isolation_level=None)
+            try:
+                connection.execute("PRAGMA busy_timeout=15000")
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS daily_ai_calls (
+                        utc_day TEXT PRIMARY KEY,
+                        calls INTEGER NOT NULL CHECK(calls >= 0),
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
+                try:
+                    os.chmod(self._db_path, 0o600)
+                except OSError:
+                    # Windows ACLs, not POSIX mode bits, control access on Windows.
+                    pass
+                self._db_ready = True
+            finally:
+                connection.close()
+
+    def _persistent_count(self, day: str) -> int:
+        self._ensure_database()
+        connection = sqlite3.connect(str(self._db_path), timeout=15.0, isolation_level=None)
+        try:
+            connection.execute("PRAGMA busy_timeout=15000")
+            row = connection.execute(
+                "SELECT calls FROM daily_ai_calls WHERE utc_day = ?", (day,)
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            connection.close()
+
     def acquire(self, limit: int = 0) -> dict:
         if isinstance(limit, bool) or int(limit) < 0:
             raise ValueError("daily AI call limit must be a non-negative integer")
+        limit = int(limit)
         day, retry_after = self._current_day()
-        with self._lock:
-            if self._day != day:
-                self._day, self._calls = day, 0
-            if limit and self._calls >= int(limit):
-                raise DailyCallLimitExceeded(self._calls, int(limit), retry_after)
-            self._calls += 1
-            return {"utc_day": self._day, "calls": self._calls, "limit": int(limit)}
+
+        if self._db_path is None:
+            with self._lock:
+                if self._day != day:
+                    self._day, self._calls = day, 0
+                if limit and self._calls >= limit:
+                    raise DailyCallLimitExceeded(self._calls, limit, retry_after)
+                self._calls += 1
+                return {"utc_day": self._day, "calls": self._calls, "limit": limit}
+
+        self._ensure_database()
+        # SQLite's write transaction protects the limit check and increment
+        # across multiple Gunicorn workers, not just threads in this process.
+        connection = sqlite3.connect(str(self._db_path), timeout=15.0, isolation_level=None)
+        try:
+            connection.execute("PRAGMA busy_timeout=15000")
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT calls FROM daily_ai_calls WHERE utc_day = ?", (day,)
+            ).fetchone()
+            used = int(row[0]) if row else 0
+            if limit and used >= limit:
+                connection.rollback()
+                raise DailyCallLimitExceeded(used, limit, retry_after)
+            new_count = used + 1
+            connection.execute(
+                """
+                INSERT INTO daily_ai_calls (utc_day, calls, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(utc_day) DO UPDATE SET
+                    calls = excluded.calls,
+                    updated_at = excluded.updated_at
+                """,
+                (day, new_count, float(self._clock())),
+            )
+            cutoff = (date.fromisoformat(day) - timedelta(days=400)).isoformat()
+            connection.execute("DELETE FROM daily_ai_calls WHERE utc_day < ?", (cutoff,))
+            connection.commit()
+            return {"utc_day": day, "calls": new_count, "limit": limit}
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def snapshot(self, limit: int = 0) -> dict:
+        if isinstance(limit, bool) or int(limit) < 0:
+            raise ValueError("daily AI call limit must be a non-negative integer")
+        limit = int(limit)
         day, retry_after = self._current_day()
-        with self._lock:
-            if self._day != day:
-                return {"utc_day": day, "calls": 0, "limit": int(limit), "remaining": None if not limit else int(limit)}
-            return {
-                "utc_day": self._day,
-                "calls": self._calls,
-                "limit": int(limit),
-                "remaining": None if not limit else max(0, int(limit) - self._calls),
-                "reset_in_seconds": retry_after,
-            }
+        if self._db_path is not None:
+            calls = self._persistent_count(day)
+        else:
+            with self._lock:
+                calls = self._calls if self._day == day else 0
+        return {
+            "utc_day": day,
+            "calls": calls,
+            "limit": limit,
+            "remaining": None if not limit else max(0, limit - calls),
+            "reset_in_seconds": retry_after,
+        }
