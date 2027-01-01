@@ -153,11 +153,6 @@ class DailyAiCallBudget:
                     )
                     """
                 )
-                columns = {
-                    row[1] for row in connection.execute("PRAGMA table_info(request_flights)").fetchall()
-                }
-                if "completed_at" not in columns:
-                    connection.execute("ALTER TABLE request_flights ADD COLUMN completed_at REAL")
                 try:
                     os.chmod(self._db_path, 0o600)
                 except OSError:
@@ -306,6 +301,11 @@ class PersistentRequestCoordinator:
                     );
                     """
                 )
+                columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(request_flights)").fetchall()
+                }
+                if "completed_at" not in columns:
+                    connection.execute("ALTER TABLE request_flights ADD COLUMN completed_at REAL")
                 try:
                     os.chmod(self._db_path, 0o600)
                 except OSError:
