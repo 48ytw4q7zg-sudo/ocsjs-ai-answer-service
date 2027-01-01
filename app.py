@@ -328,6 +328,20 @@ def _retire_client(active_client):
         _close_ai_client(active_client)
 
 
+def _safe_runtime_error_detail(exc: BaseException, limit: int = 240) -> str:
+    """Short constructor diagnostics without leaking configured credentials."""
+    detail = str(exc).replace("\\r", " ").replace("\\n", " ")
+    for secret in (Config.ANTHROPIC_API_KEY, os.getenv("ACCESS_TOKEN", "")):
+        if isinstance(secret, str) and secret:
+            detail = detail.replace(secret, "<redacted>")
+    detail = re.sub(
+        r"(?i)(authorization|api[_-]?key|access[_-]?token|password)(\\s*[:=]\\s*)[^\\s,;]+",
+        r"\\1\\2<redacted>",
+        detail,
+    )
+    return detail[:max(0, int(limit))]
+
+
 def _runtime_initialize():
     """Publish a complete runtime, then retire the previous client."""
     global _runtime_init_error, client, cache, _cache_epoch
@@ -343,7 +357,11 @@ def _runtime_initialize():
                 _close_ai_client(candidate_client)
             if client is None:
                 _runtime_init_error = type(exc).__name__
-            logger.error("运行时重建失败: %s", type(exc).__name__)
+            logger.error(
+                "运行时重建失败: %s (%s)",
+                type(exc).__name__,
+                _safe_runtime_error_detail(exc),
+            )
             raise
         previous_client = client
         client, cache = candidate_client, candidate_cache
@@ -427,7 +445,11 @@ def _initialize_runtime_if_needed() -> bool:
             _runtime_initialize()
             return client is not None
         except Exception as exc:
-            logger.error("AI 运行时当前不可用: %s", type(exc).__name__)
+            logger.error(
+                "AI 运行时当前不可用: %s (%s)",
+                type(exc).__name__,
+                _safe_runtime_error_detail(exc),
+            )
             return False
 
 
