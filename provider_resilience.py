@@ -330,8 +330,8 @@ class PersistentRequestCoordinator:
                 "(SELECT token FROM request_flights WHERE state <> 'running')"
             )
             connection.execute(
-                "DELETE FROM request_flights WHERE waiter_count=0 AND state <> 'running' "
-                "AND created_at < ?", (now - 600.0,)
+                "DELETE FROM request_flights WHERE state <> 'running' AND created_at < ?",
+                (now - 600.0,)
             )
             active = connection.execute(
                 """
