@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -238,3 +239,233 @@ class DailyAiCallBudget:
             "remaining": None if not limit else max(0, limit - calls),
             "reset_in_seconds": retry_after,
         }
+
+
+class PersistentRequestCoordinator:
+    """Cross-process single-flight coordination backed by a shared SQLite file.
+
+    Only request hashes and validated answers are stored. A completed flight is
+    retained only while already-registered waiters consume it; new requests can
+    immediately become a new leader. Expired leader leases fail closed and let a
+    later request take over after a crashed worker.
+    """
+
+    def __init__(self, db_path, clock=time.time, poll_interval: float = 0.05):
+        self._db_path = Path(db_path).expanduser().resolve()
+        self._clock = clock
+        self._poll_interval = max(0.01, float(poll_interval))
+        self._init_lock = threading.Lock()
+        self._db_ready = False
+
+    def _connect(self):
+        self._ensure_database()
+        connection = sqlite3.connect(str(self._db_path), timeout=15.0, isolation_level=None)
+        connection.execute("PRAGMA busy_timeout=15000")
+        return connection
+
+    def _ensure_database(self):
+        if self._db_ready:
+            return
+        with self._init_lock:
+            if self._db_ready:
+                return
+            self._db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            connection = sqlite3.connect(str(self._db_path), timeout=15.0, isolation_level=None)
+            try:
+                connection.execute("PRAGMA busy_timeout=15000")
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS request_flights (
+                        token TEXT PRIMARY KEY,
+                        request_key TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN ('running', 'complete', 'failed')),
+                        answer TEXT,
+                        waiter_count INTEGER NOT NULL DEFAULT 0 CHECK(waiter_count >= 0),
+                        lease_until REAL NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_request_flights_key
+                        ON request_flights(request_key, created_at);
+                    CREATE TABLE IF NOT EXISTS active_request_flights (
+                        request_key TEXT PRIMARY KEY,
+                        token TEXT NOT NULL UNIQUE,
+                        FOREIGN KEY(token) REFERENCES request_flights(token) ON DELETE CASCADE
+                    );
+                    """
+                )
+                try:
+                    os.chmod(self._db_path, 0o600)
+                except OSError:
+                    pass
+                self._db_ready = True
+            finally:
+                connection.close()
+
+    def claim(self, request_key: str, lease_seconds: float = 300.0) -> dict:
+        if not isinstance(request_key, str) or not request_key:
+            raise ValueError("request_key must be a non-empty string")
+        if (isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float))
+                or not math.isfinite(float(lease_seconds)) or lease_seconds <= 0):
+            raise ValueError("lease_seconds must be positive and finite")
+        now = float(self._clock())
+        token = uuid.uuid4().hex
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            # A worker may disappear without running Flask teardown. Expired
+            # leases become failed flights; existing waiters can then exit.
+            connection.execute(
+                "UPDATE request_flights SET state='failed', answer=NULL "
+                "WHERE state='running' AND lease_until <= ?", (now,)
+            )
+            connection.execute(
+                "DELETE FROM active_request_flights WHERE token IN "
+                "(SELECT token FROM request_flights WHERE state <> 'running')"
+            )
+            connection.execute(
+                "DELETE FROM request_flights WHERE waiter_count=0 AND state <> 'running' "
+                "AND created_at < ?", (now - 600.0,)
+            )
+            active = connection.execute(
+                """
+                SELECT f.token
+                FROM active_request_flights a
+                JOIN request_flights f ON f.token = a.token
+                WHERE a.request_key = ? AND f.state = 'running' AND f.lease_until > ?
+                """,
+                (request_key, now),
+            ).fetchone()
+            if active:
+                existing_token = active[0]
+                connection.execute(
+                    "UPDATE request_flights SET waiter_count=waiter_count+1 WHERE token=?",
+                    (existing_token,),
+                )
+                connection.commit()
+                return {"owner": False, "token": existing_token}
+            connection.execute(
+                """
+                INSERT INTO request_flights
+                    (token, request_key, state, answer, waiter_count, lease_until, created_at)
+                VALUES (?, ?, 'running', NULL, 0, ?, ?)
+                """,
+                (token, request_key, now + float(lease_seconds), now),
+            )
+            connection.execute(
+                "INSERT INTO active_request_flights(request_key, token) VALUES (?, ?)",
+                (request_key, token),
+            )
+            connection.commit()
+            return {"owner": True, "token": token}
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _consume_waiter(self, connection, token: str):
+        row = connection.execute(
+            "SELECT waiter_count FROM request_flights WHERE token=?", (token,)
+        ).fetchone()
+        if row is None:
+            return
+        remaining = max(0, int(row[0]) - 1)
+        if remaining == 0:
+            connection.execute("DELETE FROM request_flights WHERE token=?", (token,))
+        else:
+            connection.execute(
+                "UPDATE request_flights SET waiter_count=? WHERE token=?", (remaining, token)
+            )
+
+    def wait(self, token: str, timeout: float = 120.0):
+        if not isinstance(timeout, (int, float)) or timeout < 0 or not math.isfinite(float(timeout)):
+            raise ValueError("timeout must be non-negative and finite")
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT state, answer FROM request_flights WHERE token=?", (token,)
+                ).fetchone()
+                if row is None:
+                    connection.commit()
+                    return None
+                state, answer = row
+                if state != "running":
+                    self._consume_waiter(connection, token)
+                    connection.commit()
+                    return answer if state == "complete" else None
+                connection.commit()
+            except Exception:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+            finally:
+                connection.close()
+            if time.monotonic() >= deadline:
+                self.cancel_waiter(token)
+                return None
+            time.sleep(min(self._poll_interval, max(0.0, deadline - time.monotonic())))
+
+    def cancel_waiter(self, token: str):
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self._consume_waiter(connection, token)
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def complete(self, token: str, answer: str):
+        if not isinstance(answer, str) or not answer:
+            raise ValueError("answer must be a non-empty string")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE request_flights SET state='complete', answer=? "
+                "WHERE token=? AND state='running'", (answer, token)
+            )
+            connection.execute("DELETE FROM active_request_flights WHERE token=?", (token,))
+            row = connection.execute(
+                "SELECT waiter_count FROM request_flights WHERE token=?", (token,)
+            ).fetchone()
+            if row is not None and int(row[0]) == 0:
+                connection.execute("DELETE FROM request_flights WHERE token=?", (token,))
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def fail(self, token: str):
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE request_flights SET state='failed', answer=NULL "
+                "WHERE token=? AND state='running'", (token,)
+            )
+            connection.execute("DELETE FROM active_request_flights WHERE token=?", (token,))
+            row = connection.execute(
+                "SELECT waiter_count FROM request_flights WHERE token=?", (token,)
+            ).fetchone()
+            if row is not None and int(row[0]) == 0:
+                connection.execute("DELETE FROM request_flights WHERE token=?", (token,))
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
