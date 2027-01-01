@@ -682,6 +682,9 @@ def reload_config() -> bool:
 | `ACCESS_TOKEN` | `ACCESS_TOKEN` | str\|None | `None` | 访问令牌（None=只允许本机回环地址调用） |
 | `ALLOW_REMOTE_WITHOUT_TOKEN` | `ALLOW_REMOTE_WITHOUT_TOKEN` | bool | `False` | 无令牌时是否允许非本机调用（高风险） |
 | `RATE_LIMIT_PER_MINUTE` | `RATE_LIMIT_PER_MINUTE` | int | `60` | 每客户端每分钟 AI 调用上限（缓存命中不计，0=不限） |
+| `PROVIDER_CIRCUIT_FAILURE_THRESHOLD` | `PROVIDER_CIRCUIT_FAILURE_THRESHOLD` | int | `5` | 连续上游故障阈值；达到后熔断 | 
+| `PROVIDER_CIRCUIT_RECOVERY_SECONDS` | `PROVIDER_CIRCUIT_RECOVERY_SECONDS` | int | `30` | 熔断冷却秒数；结束后只允许一个探测请求 |
+| `MAX_DAILY_AI_CALLS` | `MAX_DAILY_AI_CALLS` | int | `0` | 每 UTC 日上游调用尝试上限（包括重试）；0=不限。缓存命中不计。
 | `ALLOW_LEGACY_TOKEN_LOCATIONS` | `ALLOW_LEGACY_TOKEN_LOCATIONS` | bool | `True` | 是否兼容把令牌放在网址/表单/JSON 请求体里；设为 false 后只接受请求头 |
 | `CCSWITCH_ENABLED` | `CCSWITCH_ENABLED` | bool | `True` | 服务模式是否读取 `~/.claude/settings.json`（便携版始终不读） |
 | `MAX_TOKENS` | `MAX_TOKENS` | int | `500` | AI 响应最大 token 数 |
