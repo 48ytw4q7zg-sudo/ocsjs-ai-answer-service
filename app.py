@@ -1296,7 +1296,7 @@ def build_openapi_document():
     """OpenAPI 3.0 契约；tests/test_hardening.py 逐一核对路由/方法与错误码枚举，避免文档漂移。"""
     error_codes = [
         'invalid_token', 'cross_site', 'bad_request', 'invalid_json', 'invalid_question', 'missing_question',
-        'question_too_long', 'options_too_large', 'payload_too_large', 'rate_limited', 'runtime_unavailable',
+        'question_too_long', 'options_too_large', 'invalid_options', 'payload_too_large', 'rate_limited', 'runtime_unavailable',
         'no_answer', 'uncertain_answer', 'incomplete_response', 'upstream_auth', 'upstream_rate_limited',
         'upstream_error', 'upstream_timeout', 'upstream_unreachable', 'upstream_invalid_response', 'internal_error',
         'reload_failed', 'cache_disabled',
