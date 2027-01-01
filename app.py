@@ -64,6 +64,7 @@ from provider_resilience import (
     DailyAiCallBudget,
     DailyCallLimitExceeded,
     ProviderCircuitBreaker,
+    PersistentRequestCoordinator,
 )
 
 level = getattr(logging, Config.LOG_LEVEL, logging.INFO)
@@ -119,6 +120,12 @@ def _release_search_inflight(_error=None):
         state['event'].set()
     if release_slot:
         _provider_slots.release()
+    shared_token = getattr(g, '_shared_request_flight_token', None)
+    if shared_token is not None:
+        try:
+            shared_request_coordinator.fail(shared_token)
+        except Exception as exc:
+            logger.error("Failed to release shared request flight: %s", type(exc).__name__)
 
 _BROWSER_SESSION_SECONDS = 3600
 _browser_session_secret = secrets.token_bytes(32)
@@ -131,7 +138,7 @@ _search_inflight = {}
 # Bounded local backpressure: in a multi-worker deployment each worker owns its
 # own slots; use a shared queue/semaphore if a deployment-wide cap is required.
 _provider_slots = threading.BoundedSemaphore(Config.MAX_CONCURRENT_PROVIDER_CALLS)
-_SEARCH_INFLIGHT_WAIT_SECONDS = 120.0
+_SEARCH_INFLIGHT_WAIT_SECONDS = max(120.0, Config.API_TIMEOUT * (Config.API_MAX_RETRIES + 1) * 2 + 30.0)
 cache = None
 client = None
 _runtime_init_error = None
@@ -148,6 +155,10 @@ provider_breaker = ProviderCircuitBreaker(
     Config.PROVIDER_CIRCUIT_RECOVERY_SECONDS,
 )
 daily_ai_budget = DailyAiCallBudget(db_path=Path(Config.LOG_DIR) / "daily-ai-budget.sqlite3")
+# The coordination database must live on storage shared by all worker processes.
+shared_request_coordinator = PersistentRequestCoordinator(
+    db_path=Path(Config.LOG_DIR) / "request-coordination.sqlite3"
+)
 
 # 提示词版本：写入响应与日志，便于对比不同版本的答题效果。
 PROMPT_VERSION = "2026.09.26"
@@ -1012,9 +1023,43 @@ def _search(t_start):
                 flight['waiters'] += 1
                 is_flight_leader = False
 
+        if is_flight_leader:
+            # The in-memory flight handles same-process callers; this SQLite
+            # lease extends coalescing to other Gunicorn workers on shared storage.
+            shared_claim = shared_request_coordinator.claim(
+                flight_key,
+                lease_seconds=max(
+                    300.0,
+                    Config.API_TIMEOUT * (Config.API_MAX_RETRIES + 1) * 2 + 60.0,
+                ),
+            )
+            if not shared_claim["owner"]:
+                # This worker is a follower, not a Provider caller: give its local
+                # concurrency slot back before waiting for the remote leader.
+                with _search_inflight_lock:
+                    release_slot = bool(flight.pop('slot_acquired', False))
+                if release_slot:
+                    _provider_slots.release()
+                answer = shared_request_coordinator.wait(
+                    shared_claim["token"], _SEARCH_INFLIGHT_WAIT_SECONDS
+                )
+                if answer is None:
+                    return _error_response(
+                        '相同题目的上游请求未成功或等待超时，请稍后重试',
+                        503,
+                        'upstream_error',
+                    )
+                flight['answer'] = answer
+                payload = _answer_payload(
+                    question, answer, question_type, active_model, cached=False
+                )
+                payload['coalesced'] = True
+                return jsonify(payload)
+            g._shared_request_flight_token = shared_claim["token"]
+
         if not is_flight_leader:
-            # Do not issue a second billable Provider call when an identical
-            # request is already running. On failure/timeout callers may retry.
+            # Requests in this worker join the local leader, including a worker
+            # that is itself waiting on the shared cross-process flight.
             if not flight['event'].wait(_SEARCH_INFLIGHT_WAIT_SECONDS):
                 response = app.make_response(_error_response(
                     '相同题目仍在处理中，请稍后重试', 504, 'upstream_timeout'))
@@ -1027,8 +1072,8 @@ def _search(t_start):
             payload['coalesced'] = True
             return jsonify(payload)
 
-        # Flask's teardown hook releases this exact flight and its provider slot
-        # on every return/exception path, including provider errors and client aborts.
+        # Flask's teardown hook releases this exact local flight and provider
+        # slot on every return/exception path, including errors and client aborts.
 
         allowed, retry_after = rate_limiter.acquire(_client_key(request), Config.RATE_LIMIT_PER_MINUTE)
         if not allowed:
@@ -1066,6 +1111,9 @@ def _search(t_start):
         # persistence fails, callers still receive the same answer this request
         # is already returning; errors before this point wake waiters without it.
         flight['answer'] = processed_answer
+        shared_token = getattr(g, '_shared_request_flight_token', None)
+        if shared_token is not None:
+            shared_request_coordinator.complete(shared_token, processed_answer)
         pending_write = None
         with _runtime_lock:
             if request_cache is cache and request_cache is not None and request_cache_epoch == _cache_epoch:
