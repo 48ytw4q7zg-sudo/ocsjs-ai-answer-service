@@ -597,6 +597,29 @@ class ServiceHardeningTests(unittest.TestCase):
         self.assertEqual(service.Config.ANTHROPIC_MODEL, 'retried-model')
 
 
+    def test_provider_circuit_breaks_after_retryable_upstream_failures(self):
+        service.provider_breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
+        client = RecordingClient(error=status_error(500))
+        service.client = client
+        with patch.object(service.time, 'sleep', return_value=None):
+            response = self.http.post('/api/search', json={'title': 'provider breaker fixture'})
+        self.assertEqual(len(client.calls), 1, 'second application-level retry must be stopped by the open circuit')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()['error_code'], 'provider_circuit_open')
+        self.assertEqual(response.headers['Retry-After'], '30')
+
+    def test_daily_ai_call_budget_blocks_new_upstream_attempts(self):
+        service.daily_ai_budget = DailyAiCallBudget()
+        service.Config.MAX_DAILY_AI_CALLS = 1
+        first = self.http.post('/api/search', json={'title': 'first paid fixture'})
+        second = self.http.post('/api/search', json={'title': 'second paid fixture'})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.get_json()['error_code'], 'daily_ai_budget_exhausted')
+        self.assertGreater(int(second.headers['Retry-After']), 0)
+
+
+
 class ConfigurationHelpersTests(unittest.TestCase):
     def test_ccswitch_strict_mode_distinguishes_unreadable_settings(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -801,27 +824,6 @@ class UtilityTests(unittest.TestCase):
             self.assertNotIn(forged, variants)
         # 题目自身的作答要求（翻译、选出错误项等）必须照常执行，只拒绝改变身份/规则/格式的语句。
         self.assertIn('照常完成', service.SYSTEM_PROMPT)
-
-    def test_provider_circuit_breaks_after_retryable_upstream_failures(self):
-        service.provider_breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
-        client = RecordingClient(error=status_error(500))
-        service.client = client
-        with patch.object(service.time, 'sleep', return_value=None):
-            response = self.http.post('/api/search', json={'title': 'provider breaker fixture'})
-        self.assertEqual(len(client.calls), 1, 'second application-level retry must be stopped by the open circuit')
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.get_json()['error_code'], 'provider_circuit_open')
-        self.assertEqual(response.headers['Retry-After'], '30')
-
-    def test_daily_ai_call_budget_blocks_new_upstream_attempts(self):
-        service.daily_ai_budget = DailyAiCallBudget()
-        service.Config.MAX_DAILY_AI_CALLS = 1
-        first = self.http.post('/api/search', json={'title': 'first paid fixture'})
-        second = self.http.post('/api/search', json={'title': 'second paid fixture'})
-        self.assertEqual(first.status_code, 200)
-        self.assertEqual(second.status_code, 429)
-        self.assertEqual(second.get_json()['error_code'], 'daily_ai_budget_exhausted')
-        self.assertGreater(int(second.headers['Retry-After']), 0)
 
     def test_rate_limiter_sliding_window(self):
         limiter = RateLimiter()
