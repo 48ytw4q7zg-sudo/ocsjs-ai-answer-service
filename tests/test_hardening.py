@@ -34,7 +34,7 @@ import portable_controller
 import provider_clients
 import source_launcher
 from portable_settings import PreferenceError, Preferences, ProfileStore
-from provider_clients import OpenAICompatibleClient
+from provider_clients import IncompleteResponseError, OpenAICompatibleClient, ProviderResponseError
 from provider_resilience import (
     CircuitOpenError,
     DailyAiCallBudget,
