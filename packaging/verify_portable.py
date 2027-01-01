@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_FILES = [name + '.py' for name in (
     'portable_entry', 'portable_app', 'portable_controller', 'portable_selftest',
     'portable_paths', 'portable_settings', 'app', 'config', 'ccswitch', 'logger',
-    'utils', 'provider_clients', 'provider_settings')]
+    'utils', 'provider_clients', 'provider_resilience', 'provider_settings')]
 PACKAGING_FILES = ['build_windows.ps1', 'packaging/windows.spec',
                    'packaging/verify_portable.py', 'packaging/build-requirements.txt',
                    'packaging/PORTABLE_README.txt', 'packaging/BUILD_WINDOWS.md',
@@ -77,7 +77,7 @@ if '--self-test' in sys.argv and '--self-test-output' in sys.argv:
             _report['stdout_is_none_at_exit'] = sys.stdout is None
             _report['modules'] = {}
             for name in ('app', 'config', 'portable_app', 'portable_paths', 'portable_settings',
-                         'portable_controller', 'provider_clients', 'provider_settings', 'waitress', 'anthropic',
+                         'portable_controller', 'provider_clients', 'provider_resilience', 'provider_settings', 'waitress', 'anthropic',
                          'httpx', 'certifi', 'cryptography.hazmat.bindings._rust', '_tkinter', '_ssl'):
                 module = sys.modules.get(name)
                 _report['modules'][name] = str(getattr(module, '__file__', ''))
