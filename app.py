@@ -59,6 +59,12 @@ from provider_clients import (
     portable_anthropic_headers,
     require_final_state,
 )
+from provider_resilience import (
+    CircuitOpenError,
+    DailyAiCallBudget,
+    DailyCallLimitExceeded,
+    ProviderCircuitBreaker,
+)
 
 level = getattr(logging, Config.LOG_LEVEL, logging.INFO)
 logger = setup_logger('ai_answer_service', log_dir=Config.LOG_DIR, level=level)
@@ -103,6 +109,11 @@ qa_records = deque(maxlen=MAX_RECORDS)
 start_time = time.time()
 metrics = ServiceMetrics()
 rate_limiter = RateLimiter()
+provider_breaker = ProviderCircuitBreaker(
+    Config.PROVIDER_CIRCUIT_FAILURE_THRESHOLD,
+    Config.PROVIDER_CIRCUIT_RECOVERY_SECONDS,
+)
+daily_ai_budget = DailyAiCallBudget()
 
 # 提示词版本：写入响应与日志，便于对比不同版本的答题效果。
 PROMPT_VERSION = "2026.09.26"
@@ -768,6 +779,8 @@ def _call_ai(prompt: str, max_tokens=None):
             else:
                 current_prompt = prompt
             current_temperature = _temperature_for(question_type, attempt, base_temperature)
+            provider_breaker.before_call()
+            daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
             metrics.incr('ai_calls')
             with _client_lease() as (active_client, active_model):
                 create_message = active_client.messages.create
@@ -785,15 +798,28 @@ def _call_ai(prompt: str, max_tokens=None):
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                     # anthropic SDK 对 200 但正文为空、被截断或不是 JSON 的响应直接抛解码错误：按“无法解析”报 502，不重试
                     raise ProviderResponseError(message='Provider returned an invalid response', request=None) from exc
+                # A valid HTTP/API response proves the provider is reachable even
+                # when its answer is empty and needs the existing simplified retry.
+                provider_breaker.record_success()
                 text = _extract_text_from_response(response)
                 if text:
                     return text
                 metrics.record_ai_failure('empty')
+        except CircuitOpenError:
+            metrics.record_ai_failure('provider_circuit_open')
+            raise
+        except DailyCallLimitExceeded:
+            metrics.record_ai_failure('daily_ai_budget_exhausted')
+            provider_breaker.cancel_probe()
+            raise
         except IncompleteResponseError:
             metrics.record_ai_failure('incomplete')
             raise
         except (anthropic.APIStatusError, anthropic.APITimeoutError, anthropic.APIConnectionError,
                 anthropic.APIResponseValidationError) as exc:
+            status = _safe_http_status(exc)
+            if isinstance(exc, (anthropic.APITimeoutError, anthropic.APIConnectionError)) or status == 429 or (status is not None and status >= 500):
+                provider_breaker.record_failure()
             category = _classify_api_error(exc)
             metrics.record_ai_failure(category)
             logger.warning("API call failed (attempt=%s, type=%s, status=%s, category=%s)",
@@ -977,6 +1003,26 @@ def _search(t_start):
         logger.info("完成 (耗时: %.2f秒, 答案长度: %s)", elapsed, len(processed_answer))
 
         return jsonify(_answer_payload(question, processed_answer, question_type, active_model, cached=False))
+
+    except CircuitOpenError as exc:
+        logger.warning("Provider circuit is open; retry after %ss", exc.retry_after_seconds)
+        response = app.make_response(_error_response(
+            'AI 上游暂时不稳定，熔断器已暂停请求，请稍后重试',
+            503,
+            'provider_circuit_open',
+        ))
+        response.headers['Retry-After'] = str(exc.retry_after_seconds)
+        return response
+
+    except DailyCallLimitExceeded as exc:
+        logger.info("Daily AI request budget reached (%s/%s)", exc.used, exc.limit)
+        response = app.make_response(_error_response(
+            '已达到当天 AI 调用预算上限；预算按 UTC 零点重置',
+            429,
+            'daily_ai_budget_exhausted',
+        ))
+        response.headers['Retry-After'] = str(exc.retry_after_seconds)
+        return response
 
     except IncompleteResponseError:
         logger.warning("Provider response was incomplete")
@@ -1181,6 +1227,8 @@ def get_stats():
         'qa_records_count': len(runtime_info['records']),
         'access_protection': access_protection_mode(),
         'rate_limit_per_minute': Config.RATE_LIMIT_PER_MINUTE,
+        'provider_circuit': provider_breaker.snapshot(),
+        'ai_daily_budget': daily_ai_budget.snapshot(Config.MAX_DAILY_AI_CALLS),
         'prompt_version': PROMPT_VERSION,
         'metrics': metrics.snapshot(),
     }
