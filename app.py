@@ -330,13 +330,18 @@ def _retire_client(active_client):
 
 def _safe_runtime_error_detail(exc: BaseException, limit: int = 240) -> str:
     """Short constructor diagnostics without leaking configured credentials."""
-    detail = str(exc).replace("\\r", " ").replace("\\n", " ")
+    detail = str(exc).replace("\r", " ").replace("\n", " ")
     for secret in (Config.ANTHROPIC_API_KEY, os.getenv("ACCESS_TOKEN", "")):
         if isinstance(secret, str) and secret:
             detail = detail.replace(secret, "<redacted>")
     detail = re.sub(
-        r"(?i)(authorization|api[_-]?key|access[_-]?token|password)(\\s*[:=]\\s*)[^\\s,;]+",
-        r"\\1\\2<redacted>",
+        r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^,;]+",
+        r"\1<redacted>",
+        detail,
+    )
+    detail = re.sub(
+        r"(?i)(api[_-]?key|access[_-]?token|password)\s*[:=]\s*[^\s,;]+",
+        r"\1=<redacted>",
         detail,
     )
     return detail[:max(0, int(limit))]
