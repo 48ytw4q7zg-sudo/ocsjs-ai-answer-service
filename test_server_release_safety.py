@@ -201,11 +201,14 @@ class ServerReleaseSafetyTests(unittest.TestCase):
         constructor = anthropic.Anthropic
 
         def build(**kwargs):
-            return constructor(**kwargs, http_client=http)
+            # build_ai_client now creates the supported SDK transport and passes
+            # it into Anthropic; inject the MockTransport at that factory seam.
+            return constructor(**kwargs)
 
         with patch.dict(os.environ, {"ANTHROPIC_CUSTOM_HEADERS": "X-Source-Setting: synthetic-source"}):
-            with patch.object(anthropic, "Anthropic", side_effect=build):
-                client = service.build_ai_client()
+            with patch.object(anthropic, "DefaultHttpxClient", return_value=http):
+                with patch.object(anthropic, "Anthropic", side_effect=build):
+                    client = service.build_ai_client()
             self.clients.append(client)
             service.client = client
             service._call_ai("synthetic source mode")
