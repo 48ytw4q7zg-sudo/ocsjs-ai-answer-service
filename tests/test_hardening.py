@@ -40,6 +40,7 @@ from provider_resilience import (
     DailyAiCallBudget,
     DailyCallLimitExceeded,
     ProviderCircuitBreaker,
+    PersistentRequestCoordinator,
 )
 from utils import (
     PersistentAnswerStore,
@@ -1728,3 +1729,82 @@ class ProviderResilienceTests(unittest.TestCase):
         self.assertEqual(budget.snapshot(0)["calls"], 5)
 
 
+
+
+
+def _child_join_shared_request_flight(db_path, request_key, result_queue):
+    coordinator = PersistentRequestCoordinator(db_path)
+    claim = coordinator.claim(request_key, lease_seconds=30)
+    result_queue.put(claim["owner"])
+    if not claim["owner"]:
+        result_queue.put(coordinator.wait(claim["token"], timeout=10))
+
+
+class PersistentRequestCoordinatorTests(unittest.TestCase):
+    def test_identical_requests_coalesce_across_spawned_processes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = str(Path(folder) / "request-coordination.sqlite3")
+            leader = PersistentRequestCoordinator(db_path)
+            leader_claim = leader.claim("same-provider-prompt-hash", lease_seconds=30)
+            self.assertTrue(leader_claim["owner"])
+
+            context = multiprocessing.get_context("spawn")
+            result_queue = context.Queue()
+            process = context.Process(
+                target=_child_join_shared_request_flight,
+                args=(db_path, "same-provider-prompt-hash", result_queue),
+            )
+            try:
+                process.start()
+                self.assertFalse(
+                    result_queue.get(timeout=10),
+                    "the second process must join the active shared flight, not become a second leader",
+                )
+                leader.complete(leader_claim["token"], "synthetic validated answer")
+                self.assertEqual(
+                    result_queue.get(timeout=10),
+                    "synthetic validated answer",
+                )
+                process.join(10)
+                self.assertEqual(process.exitcode, 0)
+                # Completed flights are not retained as a hidden answer cache.
+                next_claim = leader.claim("same-provider-prompt-hash", lease_seconds=30)
+                self.assertTrue(next_claim["owner"])
+                leader.fail(next_claim["token"])
+            finally:
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                result_queue.close()
+
+    def test_failed_leader_wakes_cross_process_waiter_with_no_answer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            coordinator = PersistentRequestCoordinator(Path(folder) / "requests.sqlite3")
+            owner = coordinator.claim("failed-flight", lease_seconds=30)
+            follower = coordinator.claim("failed-flight", lease_seconds=30)
+            self.assertTrue(owner["owner"])
+            self.assertFalse(follower["owner"])
+            coordinator.fail(owner["token"])
+            self.assertIsNone(coordinator.wait(follower["token"], timeout=0.5))
+
+            replacement = coordinator.claim("failed-flight", lease_seconds=30)
+            self.assertTrue(replacement["owner"])
+            coordinator.fail(replacement["token"])
+
+    def test_expired_worker_lease_allows_a_new_leader(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = [1_735_689_600.0]
+            coordinator = PersistentRequestCoordinator(
+                Path(folder) / "requests.sqlite3",
+                clock=lambda: now[0],
+            )
+            first = coordinator.claim("abandoned-flight", lease_seconds=5)
+            self.assertTrue(first["owner"])
+            follower = coordinator.claim("abandoned-flight", lease_seconds=5)
+            self.assertFalse(follower["owner"])
+
+            now[0] += 6
+            replacement = coordinator.claim("abandoned-flight", lease_seconds=5)
+            self.assertTrue(replacement["owner"])
+            self.assertIsNone(coordinator.wait(follower["token"], timeout=0.1))
+            coordinator.fail(replacement["token"])
