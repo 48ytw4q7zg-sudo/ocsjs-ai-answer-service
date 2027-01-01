@@ -47,11 +47,13 @@ function fixture(fetch) {
     assert.deepEqual(page.navigations, ['/dashboard']);
     assert.equal(page.timers.size, 0);
 
+    request = undefined;
     page = fixture(async (url, options) => { request = {url, options}; return {ok: true, json: async () => ({code: 1})}; });
     page.nodes.get('access-token').value = '令牌-SYNTHETIC';
     await page.click();
-    assert.equal(request.options.headers['X-Access-Token'], undefined, 'non-ASCII tokens cannot travel in a header');
-    assert.equal(JSON.parse(request.options.body).token, '令牌-SYNTHETIC');
+    assert.equal(request, undefined, 'non-ASCII tokens must be rejected before any network request');
+    assert.equal(page.navigations.length, 0);
+    assert.match(page.nodes.get('answer-content').innerHTML, /ASCII/);
 
     page = fixture(async (url, options) => { request = {url, options}; return {ok: true, json: async () => ({code: 1})}; });
     page.nodes.get('access-token').value = 'correct horse battery';
@@ -84,18 +86,23 @@ function fixture(fetch) {
         assert.equal(page.timers.size, 0);
         assert.match(page.nodes.get('answer-content').innerHTML, /超时/);
     }
-    // 搜索：可见 ASCII 令牌只走 X-Access-Token 请求头，不与题目放进同一个 JSON；其它字符才回退到请求体。
-    for (const [token, header, bodyToken] of [['SYNTHETIC_ASCII_TOKEN', 'SYNTHETIC_ASCII_TOKEN', undefined], ['中文口令', undefined, '中文口令']]) {
+    // 搜索：只接受可见 ASCII 令牌走请求头；非 ASCII 令牌被拒绝，绝不写入 JSON body。
+    for (const [token, header, rejected] of [['SYNTHETIC_ASCII_TOKEN', 'SYNTHETIC_ASCII_TOKEN', false], ['中文口令', undefined, true]]) {
         let searchRequest;
         page = fixture(async (url, options) => { searchRequest = {url, options}; return {ok: true, json: async () => ({code: 1, question: 'q', answer: 'a'})}; });
         page.nodes.get('access-token').value = token;
         page.nodes.get('question').value = 'synthetic question';
         await page.nodes.get('search-btn').listeners.click();
-        assert.equal(searchRequest.url, '/api/search');
-        assert.equal(searchRequest.options.headers['X-Access-Token'], header);
-        const body = JSON.parse(searchRequest.options.body);
-        assert.equal(body.token, bodyToken);
-        assert.equal(body.title, 'synthetic question');
+        if (rejected) {
+            assert.equal(searchRequest, undefined);
+            assert.match(page.nodes.get('answer-content').innerHTML, /ASCII/);
+        } else {
+            assert.equal(searchRequest.url, '/api/search');
+            assert.equal(searchRequest.options.headers['X-Access-Token'], header);
+            const body = JSON.parse(searchRequest.options.body);
+            assert.equal(body.token, undefined);
+            assert.equal(body.title, 'synthetic question');
+        }
     }
     console.log('Browser navigation: session POST, secret-free URL, header-only search token, error escaping, duplicate guard and request/body timeout checks passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -290,8 +290,9 @@ class Config:
     # 每个客户端每分钟最多触发的 AI 调用次数（缓存命中不计）；0 表示不限。
     RATE_LIMIT_PER_MINUTE = _env_int("RATE_LIMIT_PER_MINUTE", 60, min_value=0, max_value=100000)
     CCSWITCH_ENABLED = _ccswitch_enabled()
-    # 兼容旧写法：允许把令牌放在网址（?token=）或请求体里；OCS 配置改用 headers 后建议设为 false。
-    ALLOW_LEGACY_TOKEN_LOCATIONS = _env_bool("ALLOW_LEGACY_TOKEN_LOCATIONS", True)
+    # URLs and request bodies can be copied into browser history, proxy logs, and diagnostics.
+    # Header-based authentication is the default; opt in only while migrating legacy clients.
+    ALLOW_LEGACY_TOKEN_LOCATIONS = _env_bool("ALLOW_LEGACY_TOKEN_LOCATIONS", False)
 
     # ---- AI 响应配置 ----
     MAX_TOKENS = _env_int("MAX_TOKENS", 500, *SETTING_LIMITS["max_tokens"])

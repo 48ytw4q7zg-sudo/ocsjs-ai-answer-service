@@ -51,7 +51,7 @@ EduBrain 提供两类运行形态：
 | 变化 | 以前 | 现在 | 需要你做什么 |
 |------|------|------|------|
 | 未设置 `ACCESS_TOKEN` | 任何能连上端口的人都能调用 | **只允许本机直连调用**：来源必须是 127.0.0.1/::1，Host 必须是 localhost/127.0.0.1/[::1]（防 DNS 重绑定）；带 `X-Forwarded-For`/`Forwarded` 等代理头、或被其它网站用图片/iframe/表单跳转触发的请求一律 403 | 局域网 / Docker / **反向代理或内网穿透隧道**部署必须在 `.env` 设置 `ACCESS_TOKEN`；确需免令牌对外开放才设 `ALLOW_REMOTE_WITHOUT_TOKEN=true`（高风险） |
-| 令牌传递 | 头、查询参数、表单、JSON 请求体都可 | 全部仍兼容；**推荐** `X-Access-Token` 请求头。网页问答页与便携版已改用请求头；`/dashboard?token=` 首次访问后换成 HttpOnly 会话并 303 跳转到不带令牌的地址（浏览器历史/自动补全仍可能记下首次输入的网址，推荐从首页输入令牌进入）；会话 1 小时过期后仪表盘会提示重新输入 | OCS 配置改用 `headers`（见下方示例）；旧的 `data.token` 写法继续可用 |
+| 令牌传递 | 头、查询参数、表单、JSON 请求体都可 | **默认只接受** `X-Access-Token` / `Authorization` 请求头；URL / 表单 / JSON 请求体旧写法默认关闭。迁移旧客户端时可显式设置 `ALLOW_LEGACY_TOKEN_LOCATIONS=true`，迁移完成后移除。网页问答页与便携版使用请求头；仪表盘可通过首页输入令牌建立 HttpOnly 会话 | OCS 配置使用 `headers`（见下方示例），不要把令牌放在 `data.token` 或 URL |
 | 调用频率 | 无限制 | 每个客户端每分钟最多 60 次 AI 调用（缓存命中不计），超出返回 429 + `Retry-After` | 需要更高频率时调 `RATE_LIMIT_PER_MINUTE`，0 表示不限 |
 | 模型答不出 | 可能把“无法确定/抱歉”当答案返回 | 返回 `code=0`、`error_code=uncertain_answer`，不写缓存，OCS 会换用其它题库（回答为约定的“无法确定”时任何题型都算；“不知道/抱歉……”等说法只在单选/多选/判断题（及未标题型但带选项的题）中算，答案本身是某个选项时不算） | 无 |
 | 题型参数 | 未知题型原样透传 | 未知题型按通用题目处理，响应 `type` 为 `null`（已知题型回显规范化结果，如 `1` → `single`） | 无 |
@@ -63,7 +63,7 @@ EduBrain 提供两类运行形态：
 | 新接口 | — | `/api/ready`（就绪探针）、`/openapi.json`（OpenAPI 3 契约）；`/api/stats` 增加 `metrics`（QPS、延迟分位、缓存命中率、失败/重试率）与 `cache` 统计 | 无 |
 | 配置热重载 | `settings.json` 正在写入时会误回退到 `.env` | 文件暂不可读时重读一次，仍失败则保留当前配置并返回失败 | 无 |
 | DEBUG | 可与 `HOST=0.0.0.0` 同时启用 | `python app.py`/`start.bat` 拒绝在非回环地址开启 DEBUG | 无 |
-| 令牌写在网址/请求体 | 默认兼容 | 仍默认兼容；每次使用计入 `legacy_token_location` 指标并告警一次；`ALLOW_LEGACY_TOKEN_LOCATIONS=false` 后只接受请求头（`/dashboard?token=` 随之失效；首页「统计面板」改用请求头建立会话，仍可进入，但令牌须为 ASCII 字符） | OCS 配置改用 `headers` 后可关闭 |
+| 令牌写在网址/请求体 | 默认兼容 | 默认关闭；只接受请求头。旧客户端迁移可显式设 `ALLOW_LEGACY_TOKEN_LOCATIONS=true`，并尽快移除；每次旧位置使用都会进入指标并记录一次告警 | OCS 配置使用 `headers` |
 | 错误类型 | 只在响应体 `error_code` | 响应头 `X-Error-Code` 同步给出，网关/监控不解析响应体也能按错误类型统计 | 无 |
 | 答案缓存 | 仅内存，键不含模型 | 缓存键包含“协议/模型/提示词版本”，换模型或升级提示词不会命中旧答案；可选 `CACHE_PERSIST_FILE`（便携版勾选“缓存保存到 data 文件夹”）写入 SQLite，只存题目哈希与答案、不存题目原文，磁盘出错自动退回内存 | 需要跨重启复用答案时开启 |
 | 依赖版本 | 只有版本范围 | `requirements-lock.txt` 记录已测试的具体版本；启动时 anthropic/httpx 超出已测试范围会告警 | 无 |
@@ -99,7 +99,7 @@ EduBrain 提供两类运行形态：
 - **直连 API 支持**: ccswitch 离线时自动回退到 `.env` 配置，支持直连 DeepSeek 等 Anthropic 兼容 API
 - **OCS 兼容**: 完全兼容 OCS 的 AnswererWrapper 题库接口
 - **高性能缓存**: 线程安全的内存缓存（SHA-256 键 + 空闲 TTL + O(1) LRU 淘汰 + 命中率统计）；切换模型/重载配置会重建缓存
-- **安全可靠**: 未设置 ACCESS_TOKEN 时只允许本机直连调用（拒绝 DNS 重绑定、代理/隧道转发和跨站嵌入触发的请求）；推荐 `X-Access-Token` 请求头（兼容 Bearer、`?token=`、表单/JSON 字段），定长摘要比较；限流、请求体上限、`Referrer-Policy: no-referrer` 等安全响应头；配置重载/清缓存拒绝跨站请求并写审计日志；仪表盘和健康检查会在配置令牌后隐藏敏感运行信息
+- **安全可靠**: 未设置 ACCESS_TOKEN 时只允许本机直连调用（拒绝 DNS 重绑定、代理/隧道转发和跨站嵌入触发的请求）；推荐 `X-Access-Token` / Bearer 请求头；URL、表单和 JSON body 旧令牌位置默认关闭，仅迁移期间可显式启用 `ALLOW_LEGACY_TOKEN_LOCATIONS=true`；定长摘要比较；限流、请求体上限、`Referrer-Policy: no-referrer` 等安全响应头；配置重载/清缓存拒绝跨站请求并写审计日志；仪表盘和健康检查会在配置令牌后隐藏敏感运行信息
 - **可观测性**: 每个响应带 `X-Request-ID`；`/api/stats` 提供 QPS、延迟分位、缓存命中率、失败/重试率与答案解析路径统计；`/api/ready` 就绪探针；`/openapi.json` 契约
 - **多种题型**: 支持单选(single)、多选(multiple)、判断(judgement)、填空(completion)、简答(short-answer)
 - **错误处理**: API 超时、连接失败、HTTP 错误分级处理与友好提示
@@ -211,7 +211,7 @@ PowerShell 若禁脚本：`Set-ExecutionPolicy -Scope Process RemoteSigned`。
 
 ### C. OCS
 
-`GET/POST http://127.0.0.1:5000/api/search`，字段别名见 `ocs_config_example.json`。配了 `ACCESS_TOKEN` 时推荐在 OCS 配置的 `headers` 里写 `X-Access-Token`（旧的 `?token=`/`data.token` 仍兼容）；OCS 在别的电脑上访问本服务时必须设置 `ACCESS_TOKEN`。
+`GET/POST http://127.0.0.1:5000/api/search`，字段别名见 `ocs_config_example.json`。配了 `ACCESS_TOKEN` 时推荐在 OCS 配置的 `headers` 里写 `X-Access-Token`（URL / `data.token` 旧式令牌默认关闭；迁移旧客户端需临时设置 `ALLOW_LEGACY_TOKEN_LOCATIONS=true`）；OCS 在别的电脑上访问本服务时必须设置 `ACCESS_TOKEN`。
 
 ### 干净系统环境表
 
@@ -682,7 +682,7 @@ def reload_config() -> bool:
 | `ACCESS_TOKEN` | `ACCESS_TOKEN` | str\|None | `None` | 访问令牌（None=只允许本机回环地址调用） |
 | `ALLOW_REMOTE_WITHOUT_TOKEN` | `ALLOW_REMOTE_WITHOUT_TOKEN` | bool | `False` | 无令牌时是否允许非本机调用（高风险） |
 | `RATE_LIMIT_PER_MINUTE` | `RATE_LIMIT_PER_MINUTE` | int | `60` | 每客户端每分钟 AI 调用上限（缓存命中不计，0=不限） |
-| `ALLOW_LEGACY_TOKEN_LOCATIONS` | `ALLOW_LEGACY_TOKEN_LOCATIONS` | bool | `True` | 是否兼容把令牌放在网址/表单/JSON 请求体里；设为 false 后只接受请求头 |
+| `ALLOW_LEGACY_TOKEN_LOCATIONS` | `ALLOW_LEGACY_TOKEN_LOCATIONS` | bool | `False` | 默认拒绝 URL / 表单 / JSON 请求体令牌；仅迁移旧客户端时显式设为 true |
 | `CCSWITCH_ENABLED` | `CCSWITCH_ENABLED` | bool | `True` | 服务模式是否读取 `~/.claude/settings.json`（便携版始终不读） |
 | `MAX_TOKENS` | `MAX_TOKENS` | int | `500` | AI 响应最大 token 数 |
 | `SHORT_ANSWER_MAX_TOKENS` | `SHORT_ANSWER_MAX_TOKENS` | int | `1024` | 简答题输出上限下限 |

@@ -86,6 +86,7 @@ class ServiceHardeningTests(unittest.TestCase):
         self.records = list(service.qa_records)
         service.Config.ACCESS_TOKEN = None
         service.Config.ALLOW_REMOTE_WITHOUT_TOKEN = False
+        service.Config.ALLOW_LEGACY_TOKEN_LOCATIONS = False
         service.Config.RATE_LIMIT_PER_MINUTE = 60
         service.client = RecordingClient()
         service.cache = SimpleCache(60)
@@ -198,7 +199,7 @@ class ServiceHardeningTests(unittest.TestCase):
 
     def test_cookie_session_needs_browser_evidence_for_writes_only(self):
         service.Config.ACCESS_TOKEN = 'synthetic-token'
-        self.assertEqual(self.http.post('/api/session', json={'token': 'synthetic-token'}).status_code, 200)
+        self.assertEqual(self.http.post('/api/session', json={}, headers={'X-Access-Token': 'synthetic-token'}).status_code, 200)
         self.assertEqual(self.http.get('/dashboard').status_code, 200)
         self.assertEqual(self.http.post('/api/cache/clear', json={}).status_code, 403)
         same_origin = {'Origin': 'http://localhost', 'Sec-Fetch-Site': 'same-origin'}
@@ -214,9 +215,10 @@ class ServiceHardeningTests(unittest.TestCase):
         self.assertEqual(reload_response.get_json()['error_code'], 'cross_site')
         self.assertTrue(any('审计: 配置重载' in line for line in logs.output))
 
-    def test_dashboard_query_token_is_exchanged_for_cookie(self):
+    def test_dashboard_query_token_is_exchanged_for_cookie_only_in_legacy_mode(self):
         service.Config.ACCESS_TOKEN = 'synthetic-token'
-        response = self.http.get('/dashboard?token=synthetic-token')
+        with patch.object(service.Config, 'ALLOW_LEGACY_TOKEN_LOCATIONS', True):
+            response = self.http.get('/dashboard?token=synthetic-token')
         self.assertEqual(response.status_code, 303)
         self.assertEqual(response.headers['Location'], '/dashboard')
         self.assertNotIn('synthetic-token', response.headers['Set-Cookie'])
@@ -377,8 +379,18 @@ class ServiceHardeningTests(unittest.TestCase):
             self.assertEqual(response.status_code, 502)
             self.assertEqual(response.get_json()['error_code'], 'upstream_invalid_response')
 
+    def test_legacy_token_locations_are_rejected_by_secure_default(self):
+        service.Config.ACCESS_TOKEN = 'synthetic-token'
+        query = self.http.get('/api/stats?token=synthetic-token')
+        body = self.http.post('/api/session', json={'token': 'synthetic-token'})
+        header = self.http.get('/api/stats', headers={'X-Access-Token': 'synthetic-token'})
+        self.assertEqual(query.status_code, 403)
+        self.assertEqual(body.status_code, 403)
+        self.assertEqual(header.status_code, 200)
+
     def test_legacy_token_locations_can_be_disabled(self):
         service.Config.ACCESS_TOKEN = 'synthetic-token'
+        service.Config.ALLOW_LEGACY_TOKEN_LOCATIONS = True
         service._legacy_token_warned.clear()
         before = service.metrics.counters['legacy_token_location']
         with self.assertLogs(service.logger, 'WARNING') as logs:

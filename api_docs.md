@@ -27,7 +27,7 @@ AI题库服务是一个基于 Anthropic 兼容协议（也支持 OpenAI Chat / R
 
 1. **`X-Access-Token: <token>` 请求头（推荐）**
 2. `Authorization: Bearer <token>`
-3. 兼容旧版：`?token=` / `?access_token=` 查询参数、表单字段或 JSON 字段 `token`（会进入代理日志/浏览器历史，不推荐；每次使用计入 `/api/stats` 的 `legacy_token_location`，`ALLOW_LEGACY_TOKEN_LOCATIONS=false` 可关闭，关闭后只接受请求头，`/dashboard?token=` 也随之失效；首页「统计面板」用 `X-Access-Token` 请求头调用 `/api/session` 建立会话，不受影响，但令牌须为 ASCII 字符）
+3. 旧版兼容方式（URL `?token=` / `?access_token=`、表单或 JSON `token`）默认关闭。仅在迁移旧客户端时显式设置 `ALLOW_LEGACY_TOKEN_LOCATIONS=true` 才会接受；此方式可能泄露到浏览器历史、代理日志或诊断信息，使用会计入 `legacy_token_location`。迁移完成后请删除该设置。
 
 浏览器：问答页通过 `POST /api/session` 用令牌换取 HttpOnly、`SameSite=Strict` 的会话 cookie（1 小时）；带 cookie 的写操作必须同时带 `Origin` 或 `Sec-Fetch-Site` 同源证据。
 `/dashboard?token=<token>` 首次访问会建立会话并 **303 跳转到不带令牌的 `/dashboard`**，令牌不再停留在地址栏；浏览器历史/自动补全仍可能记下首次输入的网址，推荐从首页输入令牌后进入仪表盘。会话过期后仪表盘返回 403 并提示重新输入令牌。
@@ -225,7 +225,7 @@ AI题库服务是一个基于 Anthropic 兼容协议（也支持 OpenAI Chat / R
 ]
 ```
 
-旧写法 `"data": {..., "token": "your_access_token"}` 仍兼容，但令牌会出现在请求网址中。
+旧写法 `"data": {..., "token": "your_access_token"}` 默认拒绝。仅迁移旧客户端时可临时设置 `ALLOW_LEGACY_TOKEN_LOCATIONS=true`；迁移后应移除此设置。
 
 ## 运行参数速查
 
@@ -233,7 +233,7 @@ AI题库服务是一个基于 Anthropic 兼容协议（也支持 OpenAI Chat / R
 |---------|--------|------|
 | `ACCESS_TOKEN` | 无 | 访问令牌；局域网/Docker 部署必须设置 |
 | `ALLOW_REMOTE_WITHOUT_TOKEN` | `false` | 无令牌时是否允许非本机调用（高风险） |
-| `ALLOW_LEGACY_TOKEN_LOCATIONS` | `true` | 是否兼容网址/请求体里的令牌；设为 `false` 后只接受请求头 |
+| `ALLOW_LEGACY_TOKEN_LOCATIONS` | `false` | 是否临时兼容网址/请求体里的令牌；默认只接受请求头，设为 `true` 仅供旧客户端迁移 |
 | `CACHE_PERSIST_FILE` | 空 | 设置后答案缓存写入该 SQLite 文件（只存题目哈希与答案），重启后仍可命中 |
 | `RATE_LIMIT_PER_MINUTE` | `60` | 每客户端每分钟 AI 调用上限，0 表示不限 |
 | `MAX_TOKENS` / `SHORT_ANSWER_MAX_TOKENS` | `500` / `1024` | 输出上限；简答题至少取后者 |

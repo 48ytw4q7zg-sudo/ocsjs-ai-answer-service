@@ -143,9 +143,10 @@ class RuntimeCompletionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertTrue(response.is_json)
 
-    def test_valid_unicode_token_works_in_json(self):
+    def test_valid_unicode_token_works_in_json_only_in_legacy_migration_mode(self):
         service.Config.ACCESS_TOKEN = '中文令牌'
-        with patch('app._call_ai', return_value='answer'):
+        with patch.object(service.Config, 'ALLOW_LEGACY_TOKEN_LOCATIONS', True), \
+             patch('app._call_ai', return_value='answer'):
             response = self.http.post('/api/search', json={'question': 'test', 'token': '中文令牌'})
         self.assertEqual(response.status_code, 200)
 

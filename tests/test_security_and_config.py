@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-api-key")
@@ -70,14 +71,30 @@ class ConfigAndSecurityTests(unittest.TestCase):
 
         try:
             missing_token = app_module.app.test_client().get("/dashboard")
-            valid_token = app_module.app.test_client().get(
-                "/dashboard", query_string={"token": "dashboard-token"}, follow_redirects=True
-            )
+            with patch("app.Config.ALLOW_LEGACY_TOKEN_LOCATIONS", True):
+                valid_token = app_module.app.test_client().get(
+                    "/dashboard", query_string={"token": "dashboard-token"}, follow_redirects=True
+                )
         finally:
             app_module.Config.ACCESS_TOKEN = original_token
 
         self.assertEqual(missing_token.status_code, 403)
         self.assertEqual(valid_token.status_code, 200)
+
+    def test_legacy_url_and_body_tokens_are_disabled_by_default(self):
+        self.assertFalse(app_module.Config.ALLOW_LEGACY_TOKEN_LOCATIONS)
+        original_token = app_module.Config.ACCESS_TOKEN
+        app_module.Config.ACCESS_TOKEN = "default-secure-token"
+        try:
+            client = app_module.app.test_client()
+            query = client.get("/api/stats", query_string={"token": "default-secure-token"})
+            body = client.post("/api/session", json={"token": "default-secure-token"})
+            header = client.get("/api/stats", headers={"X-Access-Token": "default-secure-token"})
+        finally:
+            app_module.Config.ACCESS_TOKEN = original_token
+        self.assertEqual(query.status_code, 403)
+        self.assertEqual(body.status_code, 403)
+        self.assertEqual(header.status_code, 200)
 
     def test_dashboard_actions_send_access_token_from_query_string(self):
         response = app_module.app.test_client().get("/dashboard")
@@ -92,9 +109,10 @@ class ConfigAndSecurityTests(unittest.TestCase):
 
         try:
             public_response = app_module.app.test_client().get("/api/health")
-            private_response = app_module.app.test_client().get(
-                "/api/health", query_string={"token": "health-token"}
-            )
+            with patch("app.Config.ALLOW_LEGACY_TOKEN_LOCATIONS", True):
+                private_response = app_module.app.test_client().get(
+                    "/api/health", query_string={"token": "health-token"}
+                )
         finally:
             app_module.Config.ACCESS_TOKEN = original_token
 
@@ -128,9 +146,10 @@ class ConfigAndSecurityTests(unittest.TestCase):
 
         try:
             response = app_module.app.test_client().get("/api/stats")
-            authed_response = app_module.app.test_client().get(
-                "/api/stats", query_string={"token": "stats-token"}
-            )
+            with patch("app.Config.ALLOW_LEGACY_TOKEN_LOCATIONS", True):
+                authed_response = app_module.app.test_client().get(
+                    "/api/stats", query_string={"token": "stats-token"}
+                )
         finally:
             app_module.Config.ACCESS_TOKEN = original_token
 
