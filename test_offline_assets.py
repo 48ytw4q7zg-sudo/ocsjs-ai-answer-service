@@ -78,6 +78,13 @@ class OfflineAssetTests(unittest.TestCase):
         self.assertTrue(target.is_file(), f"Missing local dependency: {target}")
         return target
 
+    def test_vendor_asset_overwrite_uses_non_empty_atomic_backup_path(self):
+        script = (ROOT / "packaging/vendor-assets.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Replace-FileAtomically", script)
+        self.assertIn("('.vendor-backup-' + [Guid]::NewGuid().ToString('N') + '.bak')", script)
+        self.assertIn("[System.IO.File]::Replace($Source, $Destination, $backup)", script)
+        self.assertNotIn("[System.IO.File]::Replace($temporary, $destination, $null)", script)
+
     def test_manifest_files_are_present_and_hash_locked(self):
         self.assertEqual(self.manifest["schema_version"], 1)
         paths = [asset["path"] for asset in self.assets]
