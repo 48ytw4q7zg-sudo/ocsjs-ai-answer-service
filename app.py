@@ -113,7 +113,7 @@ provider_breaker = ProviderCircuitBreaker(
     Config.PROVIDER_CIRCUIT_FAILURE_THRESHOLD,
     Config.PROVIDER_CIRCUIT_RECOVERY_SECONDS,
 )
-daily_ai_budget = DailyAiCallBudget()
+daily_ai_budget = DailyAiCallBudget(db_path=Path(Config.LOG_DIR) / "daily-ai-budget.sqlite3")
 
 # 提示词版本：写入响应与日志，便于对比不同版本的答题效果。
 PROMPT_VERSION = "2026.09.26"
