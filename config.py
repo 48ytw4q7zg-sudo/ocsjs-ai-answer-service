@@ -278,6 +278,9 @@ class Config:
     API_MAX_RETRIES = _env_int("API_MAX_RETRIES", 2, *SETTING_LIMITS["max_retries"])
     API_PROTOCOL = 'anthropic' if _ccswitch else _env_choice('AI_API_PROTOCOL', 'anthropic', SUPPORTED_PROTOCOLS)
     REASONING_EFFORT = _env_choice('AI_REASONING_EFFORT', 'auto', REASONING_EFFORTS)
+    # 连续上游失败达到阈值后暂停请求；冷却结束后仅放行一个探测请求。
+    PROVIDER_CIRCUIT_FAILURE_THRESHOLD = _env_int("PROVIDER_CIRCUIT_FAILURE_THRESHOLD", 5, min_value=1, max_value=100)
+    PROVIDER_CIRCUIT_RECOVERY_SECONDS = _env_int("PROVIDER_CIRCUIT_RECOVERY_SECONDS", 30, min_value=1, max_value=3600)
 
     # ---- 日志配置 ----
     LOG_LEVEL = _env_log_level("LOG_LEVEL", "INFO")
@@ -289,6 +292,8 @@ class Config:
     ALLOW_REMOTE_WITHOUT_TOKEN = _env_bool("ALLOW_REMOTE_WITHOUT_TOKEN", False)
     # 每个客户端每分钟最多触发的 AI 调用次数（缓存命中不计）；0 表示不限。
     RATE_LIMIT_PER_MINUTE = _env_int("RATE_LIMIT_PER_MINUTE", 60, min_value=0, max_value=100000)
+    # 每 UTC 日允许的上游 AI 调用尝试数（包含重试）；0 表示不设日上限。
+    MAX_DAILY_AI_CALLS = _env_int("MAX_DAILY_AI_CALLS", 0, min_value=0, max_value=1000000)
     CCSWITCH_ENABLED = _ccswitch_enabled()
     # 兼容旧写法：允许把令牌放在网址（?token=）或请求体里；OCS 配置改用 headers 后建议设为 false。
     ALLOW_LEGACY_TOKEN_LOCATIONS = _env_bool("ALLOW_LEGACY_TOKEN_LOCATIONS", True)
