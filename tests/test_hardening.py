@@ -1037,6 +1037,19 @@ class ServiceHardeningTests(unittest.TestCase):
             service._provider_budget_state.initial_attempt_prepaid = False
             client.close()
 
+    def test_failed_client_lease_does_not_leave_a_prepaid_attempt_marker(self):
+        service.daily_ai_budget = DailyAiCallBudget()
+        service.Config.MAX_DAILY_AI_CALLS = 5
+        service._provider_budget_state.initial_attempt_prepaid = False
+
+        with patch.object(service, "_client_lease", side_effect=RuntimeError("synthetic lease failure")):
+            with self.assertRaisesRegex(RuntimeError, "synthetic lease failure"):
+                service._call_ai("lease failure must not poison next request")
+
+        self.assertFalse(service._provider_budget_state.initial_attempt_prepaid)
+        service._provider_http_request_budget_hook(None)
+        self.assertEqual(service.daily_ai_budget.snapshot(5)["calls"], 2)
+
     def test_unlimited_daily_budget_does_not_touch_an_unavailable_log_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             budget = DailyAiCallBudget(db_path=Path(folder) / "missing" / "budget.sqlite3")
