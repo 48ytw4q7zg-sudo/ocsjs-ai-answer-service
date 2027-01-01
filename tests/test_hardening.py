@@ -34,6 +34,12 @@ import provider_clients
 import source_launcher
 from portable_settings import PreferenceError, Preferences, ProfileStore
 from provider_clients import OpenAICompatibleClient
+from provider_resilience import (
+    CircuitOpenError,
+    DailyAiCallBudget,
+    DailyCallLimitExceeded,
+    ProviderCircuitBreaker,
+)
 from utils import (
     PersistentAnswerStore,
     PromptText,
@@ -83,6 +89,8 @@ class ServiceHardeningTests(unittest.TestCase):
     def setUp(self):
         self.config = {key: value for key, value in vars(service.Config).items() if key.isupper()}
         self.runtime = service.client, service.cache, service._runtime_init_error
+        self.breaker = service.provider_breaker
+        self.daily_budget = service.daily_ai_budget
         self.records = list(service.qa_records)
         service.Config.ACCESS_TOKEN = None
         service.Config.ALLOW_REMOTE_WITHOUT_TOKEN = False
@@ -91,12 +99,16 @@ class ServiceHardeningTests(unittest.TestCase):
         service.cache = SimpleCache(60)
         service._runtime_init_error = None
         service.rate_limiter.reset()
+        service.provider_breaker.reset()
+        service.daily_ai_budget.reset()
         self.http = service.app.test_client()
 
     def tearDown(self):
         for key, value in self.config.items():
             setattr(service.Config, key, value)
         service.client, service.cache, service._runtime_init_error = self.runtime
+        service.provider_breaker = self.breaker
+        service.daily_ai_budget = self.daily_budget
         service.qa_records.clear()
         service.qa_records.extend(self.records)
         service.rate_limiter.reset()
@@ -790,6 +802,27 @@ class UtilityTests(unittest.TestCase):
         # 题目自身的作答要求（翻译、选出错误项等）必须照常执行，只拒绝改变身份/规则/格式的语句。
         self.assertIn('照常完成', service.SYSTEM_PROMPT)
 
+    def test_provider_circuit_breaks_after_retryable_upstream_failures(self):
+        service.provider_breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
+        client = RecordingClient(error=status_error(500))
+        service.client = client
+        with patch.object(service.time, 'sleep', return_value=None):
+            response = self.http.post('/api/search', json={'title': 'provider breaker fixture'})
+        self.assertEqual(len(client.calls), 1, 'second application-level retry must be stopped by the open circuit')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()['error_code'], 'provider_circuit_open')
+        self.assertEqual(response.headers['Retry-After'], '30')
+
+    def test_daily_ai_call_budget_blocks_new_upstream_attempts(self):
+        service.daily_ai_budget = DailyAiCallBudget()
+        service.Config.MAX_DAILY_AI_CALLS = 1
+        first = self.http.post('/api/search', json={'title': 'first paid fixture'})
+        second = self.http.post('/api/search', json={'title': 'second paid fixture'})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.get_json()['error_code'], 'daily_ai_budget_exhausted')
+        self.assertEqual(second.headers['Retry-After'], str(second.get_json().get('retry_after', '')) if second.get_json().get('retry_after') else second.headers['Retry-After'])
+
     def test_rate_limiter_sliding_window(self):
         limiter = RateLimiter()
         self.assertEqual(limiter.acquire('client', 2, now=0), (True, 0))
@@ -1201,3 +1234,57 @@ class ProviderRetryPolicyTests(unittest.TestCase):
                 self.assertEqual(result.content[0].text, 'synthetic answer')
                 jitter.assert_called_once_with(0.25, 0.5)
                 sleep.assert_called_once_with(0.37)
+
+
+class ProviderResilienceTests(unittest.TestCase):
+    def test_circuit_breaker_allows_one_half_open_probe_and_recovers(self):
+        now = [100.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=2, recovery_seconds=10, clock=lambda: now[0])
+        breaker.before_call()
+        breaker.record_failure()
+        breaker.before_call()
+        breaker.record_failure()
+        self.assertEqual(breaker.snapshot()["state"], "open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+
+        now[0] = 110.0
+        breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+        breaker.record_success()
+        self.assertEqual(breaker.snapshot()["state"], "closed")
+        self.assertEqual(breaker.snapshot()["consecutive_failures"], 0)
+
+    def test_half_open_probe_failure_reopens_the_circuit(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=5, clock=lambda: now[0])
+        breaker.before_call()
+        breaker.record_failure()
+        now[0] = 5.0
+        breaker.before_call()
+        breaker.record_failure()
+        self.assertEqual(breaker.snapshot()["state"], "open")
+        self.assertEqual(breaker.snapshot()["retry_after_seconds"], 5)
+
+    def test_daily_ai_budget_counts_retries_and_resets_at_utc_midnight(self):
+        now = [datetime_timestamp := 1_735_689_599.0]
+        budget = DailyAiCallBudget(clock=lambda: now[0])
+        self.assertEqual(budget.acquire(2)["calls"], 1)
+        self.assertEqual(budget.acquire(2)["calls"], 2)
+        with self.assertRaises(DailyCallLimitExceeded) as raised:
+            budget.acquire(2)
+        self.assertEqual(raised.exception.used, 2)
+        self.assertEqual(raised.exception.limit, 2)
+        self.assertLessEqual(raised.exception.retry_after_seconds, 2)
+        now[0] = datetime_timestamp + 2
+        self.assertEqual(budget.acquire(2)["calls"], 1)
+
+    def test_unlimited_daily_budget_tracks_without_rejecting(self):
+        budget = DailyAiCallBudget(clock=lambda: 1_735_689_600.0)
+        for _ in range(5):
+            budget.acquire(0)
+        self.assertEqual(budget.snapshot(0)["calls"], 5)
+
+
