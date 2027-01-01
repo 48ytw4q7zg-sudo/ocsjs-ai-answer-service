@@ -1000,6 +1000,136 @@ class ServiceHardeningTests(unittest.TestCase):
 
 
 
+    def test_sdk_internal_retries_are_each_charged_before_the_http_request(self):
+        service.daily_ai_budget = DailyAiCallBudget()
+        service.Config.MAX_DAILY_AI_CALLS = 1
+        service.daily_ai_budget.acquire(1)  # The initial messages.create attempt is prepaid.
+        service._provider_budget_state.initial_attempt_prepaid = True
+        dispatched = []
+
+        def handler(request):
+            dispatched.append(request)
+            return httpx.Response(
+                503, headers={"Retry-After": "0"}, request=request, json={"error": "temporary"}
+            )
+
+        http_client = httpx.Client(
+            transport=httpx.MockTransport(handler),
+            event_hooks={"request": [service._provider_http_request_budget_hook]},
+        )
+        client = OpenAICompatibleClient(
+            api_key="synthetic-key",
+            base_url="https://provider.invalid/v1",
+            protocol="openai_chat",
+            max_retries=2,
+            http_client=http_client,
+        )
+        try:
+            with self.assertRaises(DailyCallLimitExceeded):
+                client.create(
+                    model="synthetic-model", max_tokens=10, temperature=0,
+                    system="test", messages=[{"role": "user", "content": "fixture"}],
+                )
+            self.assertEqual(len(dispatched), 1,
+                             "the SDK retry must be rejected before a second HTTP dispatch")
+            self.assertEqual(service.daily_ai_budget.snapshot(1)["calls"], 1)
+        finally:
+            service._provider_budget_state.initial_attempt_prepaid = False
+            client.close()
+
+    def test_unlimited_daily_budget_does_not_touch_an_unavailable_log_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            budget = DailyAiCallBudget(db_path=Path(folder) / "missing" / "budget.sqlite3")
+            with patch.object(budget, "_ensure_database", side_effect=OSError("read-only log directory")):
+                result = budget.acquire(0)
+                self.assertEqual(result["calls"], 1)
+                self.assertEqual(budget.snapshot(0)["calls"], 1)
+
+    def test_half_open_probe_is_released_after_non_transient_incomplete_response(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=1, clock=lambda: now[0])
+        breaker.before_call()
+        breaker.record_failure()
+        now[0] = 2.0
+        service.provider_breaker = breaker
+        service.client = RecordingClient(error=IncompleteResponseError())
+
+        with self.assertRaises(IncompleteResponseError):
+            service._call_ai("half-open incomplete response fixture")
+
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        breaker.before_call()  # A new probe is allowed; the old one was cancelled.
+        breaker.cancel_probe()
+
+    def test_malformed_provider_response_does_not_trip_the_circuit_breaker(self):
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
+        service.provider_breaker = breaker
+        service.client = RecordingClient(
+            error=ProviderResponseError(message="invalid response", request=None)
+        )
+
+        with self.assertRaises(ProviderResponseError):
+            service._call_ai("invalid response fixture")
+
+        self.assertEqual(breaker.snapshot()["state"], "closed")
+        breaker.before_call()
+        breaker.record_success()
+
+    def test_http_408_counts_as_a_transient_circuit_breaker_failure(self):
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
+        service.provider_breaker = breaker
+        service.client = RecordingClient(error=status_error(408))
+
+        with self.assertRaises(CircuitOpenError):
+            service._call_ai("HTTP 408 circuit fixture")
+
+        self.assertEqual(breaker.snapshot()["state"], "open")
+
+    def test_openapi_lists_resilience_error_codes_and_daily_budget_429(self):
+        document = service.build_openapi_document()
+        serialized = json.dumps(document, ensure_ascii=False)
+        for code in ("provider_circuit_open", "daily_ai_budget_exhausted", "provider_busy"):
+            self.assertIn(code, serialized)
+        self.assertIn("每日上游调用预算", serialized)
+
+    def test_inflight_key_changes_when_provider_protocol_changes(self):
+        original = service.Config.API_PROTOCOL
+        try:
+            service.Config.API_PROTOCOL = "openai_chat"
+            first = service._search_inflight_key("protocol fixture", "single", "")
+            service.Config.API_PROTOCOL = "openai_responses"
+            second = service._search_inflight_key("protocol fixture", "single", "")
+            self.assertNotEqual(first, second)
+        finally:
+            service.Config.API_PROTOCOL = original
+
+    def test_cache_is_rechecked_before_a_new_flight_is_charged(self):
+        with patch.object(
+            service.cache,
+            "get_with_age",
+            side_effect=[None, ("answer from a just-completed leader", 1.25)],
+        ) as cache_lookup, patch.object(service, "_call_ai") as provider_call:
+            response = self.http.post("/api/search", json={"title": "late cache fixture"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["cached"])
+        self.assertEqual(cache_lookup.call_count, 2)
+        provider_call.assert_not_called()
+
+    def test_follower_wait_budget_covers_the_full_configured_request_budget(self):
+        configured_budget = service.Config.API_TIMEOUT * (service.Config.API_MAX_RETRIES + 1) * 2
+        self.assertGreaterEqual(service._SEARCH_INFLIGHT_WAIT_SECONDS, configured_budget)
+
+    def test_runtime_packaging_allowlists_include_provider_resilience(self):
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+        portable = (root / "packaging" / "verify_portable.py").read_text(encoding="utf-8")
+        spec = (root / "packaging" / "windows.spec").read_text(encoding="utf-8")
+        self.assertIn("provider_resilience.py", dockerfile)
+        self.assertIn("'provider_resilience'", portable)
+        self.assertIn("'provider_resilience'", spec)
+
+
 class ConfigurationHelpersTests(unittest.TestCase):
     def test_ccswitch_strict_mode_distinguishes_unreadable_settings(self):
         with tempfile.TemporaryDirectory() as folder:
