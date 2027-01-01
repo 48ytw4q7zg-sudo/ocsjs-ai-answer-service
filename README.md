@@ -1749,3 +1749,12 @@ git -c http.sslBackend=openssl push origin main
 ## 许可证
 
 本项目仅供个人学习使用。详见 [LICENSE](./LICENSE) 文件。
+
+
+## 多 Worker 请求协调与并发上限
+
+源码服务在多个 Gunicorn Worker 中运行时，完全相同的题目请求会通过 `LOG_DIR/request-coordination.sqlite3` 中的 SQLite flight 记录进行跨进程合并；已登记的等待者读取同一份已验证答案，失败请求会唤醒等待者并允许后续请求重新成为 leader。完成结果不会作为额外答案缓存保留，因而不会绕过 `ENABLE_CACHE` / 缓存过期策略。
+
+`MAX_CONCURRENT_PROVIDER_CALLS`（默认 8）是共享该协调数据库的 Worker 之间的总并发上限，不再是每个进程各自独立的额度。进程被强制终止时，Provider flight 和并发许可通过有期限的租约恢复；租约期限高于配置的最坏请求预算。
+
+**部署约束：** 同一组 Worker 必须使用同一个、可写且持久的 `LOG_DIR`，并运行在同一主机/共享本地文件系统上。SQLite WAL 不应放在不保证 SQLite 锁语义的网络文件系统；多主机部署必须改用具备事务/租约能力的集中式数据库或队列。不同 `LOG_DIR` 的进程不共享协调状态。
