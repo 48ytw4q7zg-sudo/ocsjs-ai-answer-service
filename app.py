@@ -907,9 +907,12 @@ def _search(t_start):
         options = _first_non_empty_value(source, *_OPTIONS_FIELD_ALIASES)
         g.question_field = question_field
 
-        if isinstance(question, (dict, list, tuple, bool)):
+        # GET/form values are already strings. For JSON, reject implicit
+        # scalar coercion (for example 123 -> "123") so malformed clients fail
+        # at the API boundary instead of becoming valid-looking prompts.
+        if question is not None and not isinstance(question, str):
             return _error_response('问题内容必须是文本', 400, 'invalid_question')
-        question = "" if question is None else str(question).strip()
+        question = "" if question is None else question.strip()
         if not question:
             logger.warning("未提供问题内容")
             return _error_response('未提供问题内容', 400, 'missing_question')
