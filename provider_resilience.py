@@ -153,6 +153,11 @@ class DailyAiCallBudget:
                     )
                     """
                 )
+                columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(request_flights)").fetchall()
+                }
+                if "completed_at" not in columns:
+                    connection.execute("ALTER TABLE request_flights ADD COLUMN completed_at REAL")
                 try:
                     os.chmod(self._db_path, 0o600)
                 except OSError:
@@ -178,7 +183,7 @@ class DailyAiCallBudget:
         limit = _validate_non_negative_integer(limit, "daily AI call limit")
         day, retry_after = self._current_day()
 
-        if self._db_path is None:
+        if self._db_path is None or limit == 0:
             with self._lock:
                 if self._day != day:
                     self._day, self._calls = day, 0
@@ -227,7 +232,7 @@ class DailyAiCallBudget:
     def snapshot(self, limit: int = 0) -> dict:
         limit = _validate_non_negative_integer(limit, "daily AI call limit")
         day, retry_after = self._current_day()
-        if self._db_path is not None:
+        if self._db_path is not None and limit > 0:
             calls = self._persistent_count(day)
         else:
             with self._lock:
@@ -284,7 +289,8 @@ class PersistentRequestCoordinator:
                         answer TEXT,
                         waiter_count INTEGER NOT NULL DEFAULT 0 CHECK(waiter_count >= 0),
                         lease_until REAL NOT NULL,
-                        created_at REAL NOT NULL
+                        created_at REAL NOT NULL,
+                        completed_at REAL
                     );
                     CREATE INDEX IF NOT EXISTS idx_request_flights_key
                         ON request_flights(request_key, created_at);
@@ -344,6 +350,24 @@ class PersistentRequestCoordinator:
             ).fetchone()
             if active:
                 existing_token = active[0]
+                connection.execute(
+                    "UPDATE request_flights SET waiter_count=waiter_count+1 WHERE token=?",
+                    (existing_token,),
+                )
+                connection.commit()
+                return {"owner": False, "token": existing_token}
+            # A tiny completed-flight handoff closes the cache-miss/teardown race
+            # across processes without becoming a durable answer cache.
+            completed = connection.execute(
+                """
+                SELECT token FROM request_flights
+                WHERE request_key = ? AND state = 'complete' AND completed_at >= ?
+                ORDER BY completed_at DESC LIMIT 1
+                """,
+                (request_key, now - 5.0),
+            ).fetchone()
+            if completed:
+                existing_token = completed[0]
                 connection.execute(
                     "UPDATE request_flights SET waiter_count=waiter_count+1 WHERE token=?",
                     (existing_token,),
@@ -436,15 +460,16 @@ class PersistentRequestCoordinator:
         try:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
-                "UPDATE request_flights SET state='complete', answer=? "
-                "WHERE token=? AND state='running'", (answer, token)
+                "UPDATE request_flights SET state='complete', answer=?, completed_at=? "
+                "WHERE token=? AND state='running'",
+                (answer, float(self._clock()), token)
             )
             connection.execute("DELETE FROM active_request_flights WHERE token=?", (token,))
             row = connection.execute(
                 "SELECT waiter_count FROM request_flights WHERE token=?", (token,)
             ).fetchone()
-            if row is not None and int(row[0]) == 0:
-                connection.execute("DELETE FROM request_flights WHERE token=?", (token,))
+            # Keep a zero-waiter completion briefly for a request that missed
+            # the cache just before this leader finished in another worker.
             connection.commit()
         except Exception:
             if connection.in_transaction:
