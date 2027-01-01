@@ -109,23 +109,30 @@ def _search_inflight_key(question: str, question_type: str, options: str) -> str
 @app.teardown_request
 def _release_search_inflight(_error=None):
     token = getattr(g, '_search_inflight_token', None)
-    if token is None:
-        return
-    key, state = token
-    with _search_inflight_lock:
-        if _search_inflight.get(key) is state:
-            del _search_inflight[key]
-        release_slot = bool(state.pop('slot_acquired', False))
-        # Followers wake only after the leader's final response path has completed.
-        state['event'].set()
-    if release_slot:
-        _provider_slots.release()
+    if token is not None:
+        key, state = token
+        with _search_inflight_lock:
+            if _search_inflight.get(key) is state:
+                del _search_inflight[key]
+            release_slot = bool(state.pop('slot_acquired', False))
+            # Followers wake only after the leader's final response path has completed.
+            state['event'].set()
+        if release_slot:
+            _provider_slots.release()
+
     shared_token = getattr(g, '_shared_request_flight_token', None)
     if shared_token is not None:
         try:
             shared_request_coordinator.fail(shared_token)
         except Exception as exc:
             logger.error("Failed to release shared request flight: %s", type(exc).__name__)
+
+    shared_slot_token = getattr(g, '_shared_provider_slot_token', None)
+    if shared_slot_token is not None:
+        try:
+            shared_request_coordinator.release_provider_slot(shared_slot_token)
+        except Exception as exc:
+            logger.error("Failed to release shared Provider slot: %s", type(exc).__name__)
 
 _BROWSER_SESSION_SECONDS = 3600
 _browser_session_secret = secrets.token_bytes(32)
@@ -1056,6 +1063,20 @@ def _search(t_start):
                 payload['coalesced'] = True
                 return jsonify(payload)
             g._shared_request_flight_token = shared_claim["token"]
+            shared_slot_token = shared_request_coordinator.acquire_provider_slot(
+                Config.MAX_CONCURRENT_PROVIDER_CALLS,
+                lease_seconds=max(
+                    300.0,
+                    Config.API_TIMEOUT * (Config.API_MAX_RETRIES + 1) * 2 + 120.0,
+                ),
+            )
+            if shared_slot_token is None:
+                metrics.incr('provider_concurrency_rejected')
+                response = app.make_response(_error_response(
+                    'AI 请求队列已满，请稍后重试', 503, 'provider_busy'))
+                response.headers['Retry-After'] = '1'
+                return response
+            g._shared_provider_slot_token = shared_slot_token
 
         if not is_flight_leader:
             # Requests in this worker join the local leader, including a worker
