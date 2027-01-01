@@ -524,7 +524,7 @@ class ServiceHardeningTests(unittest.TestCase):
         self.assertIsNone(service.cache.get(
             'singleflight cancellation fixture', 'single', 'A. Alpha\\nB. Beta'))
 
-    def test_singleflight_registry_is_process_local_not_cross_worker_coordination(self):
+    def test_in_memory_singleflight_registry_is_only_the_worker_local_fast_path(self):
         key = 'cross-process-fixture-only'
         marker_state = {'event': threading.Event(), 'answer': None, 'waiters': 0}
         with service._search_inflight_lock:
@@ -539,7 +539,7 @@ class ServiceHardeningTests(unittest.TestCase):
             process.join(15)
             self.assertEqual(process.exitcode, 0)
             self.assertFalse(child_observed,
-                "the local Event/dict do not coordinate identical requests across worker processes")
+                "the worker-local Event/dict remains local; PersistentRequestCoordinator covers cross-worker requests")
             with service._search_inflight_lock:
                 self.assertIn(key, service._search_inflight)
         finally:
