@@ -348,6 +348,70 @@ class ServiceHardeningTests(unittest.TestCase):
         )
         self.assertEqual(service._search_inflight, {}, "completed flight state must be removed")
 
+    def test_concurrent_identical_question_failure_wakes_waiters_and_clears_flight(self):
+        service.Config.RATE_LIMIT_PER_MINUTE = 1
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        calls = []
+        calls_lock = threading.Lock()
+        responses = []
+        responses_lock = threading.Lock()
+
+        def failing_provider(prompt):
+            with calls_lock:
+                calls.append(str(prompt))
+            provider_started.set()
+            if not release_provider.wait(5):
+                raise AssertionError("test did not release the synthetic provider")
+            raise RuntimeError("synthetic provider failure")
+
+        def send_request():
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': 'shared failing concurrent question',
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                with responses_lock:
+                    responses.append((response.status_code, response.get_json()))
+
+        leader = threading.Thread(target=send_request)
+        follower = threading.Thread(target=send_request)
+        with patch.object(service, '_call_ai', side_effect=failing_provider):
+            leader.start()
+            self.assertTrue(provider_started.wait(2), "leader should enter the synthetic provider")
+            follower.start()
+
+            deadline = time.monotonic() + 2
+            follower_registered = False
+            while time.monotonic() < deadline:
+                with service._search_inflight_lock:
+                    follower_registered = any(
+                        state['waiters'] >= 1 for state in service._search_inflight.values()
+                    )
+                if follower_registered:
+                    break
+                time.sleep(0.005)
+            self.assertTrue(follower_registered, "second request should join the existing in-flight key")
+            release_provider.set()
+            leader.join(5)
+            follower.join(5)
+
+        self.assertFalse(leader.is_alive())
+        self.assertFalse(follower.is_alive())
+        self.assertEqual(len(calls), 1, "failed concurrent requests must still issue one provider call")
+        self.assertEqual(len(responses), 2)
+        self.assertEqual([status for status, _payload in responses], [503, 503])
+        self.assertEqual(
+            {payload['error_code'] for _status, payload in responses},
+            {'runtime_unavailable', 'upstream_error'},
+        )
+        self.assertIsNone(
+            service.cache.get('shared failing concurrent question', 'single', 'A. Alpha\\nB. Beta'),
+            "failed in-flight requests must not populate the answer cache",
+        )
+        self.assertEqual(service._search_inflight, {}, "failed flight state must be removed")
+
     def test_rate_limit_counts_ai_calls_but_not_cache_hits(self):
         service.Config.RATE_LIMIT_PER_MINUTE = 2
         with patch.object(service, '_call_ai', return_value='answer'):
