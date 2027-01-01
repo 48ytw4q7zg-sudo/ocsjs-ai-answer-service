@@ -1999,3 +1999,59 @@ class PersistentProviderSlotTests(unittest.TestCase):
             recovered = coordinator.acquire_provider_slot(limit=1, lease_seconds=5)
             self.assertIsNotNone(recovered)
             coordinator.release_provider_slot(recovered)
+
+
+
+class PersistentRequestCompletionHandoffTests(unittest.TestCase):
+    def test_late_cross_worker_cache_miss_joins_brief_completed_flight(self):
+        with tempfile.TemporaryDirectory() as folder:
+            coordinator = PersistentRequestCoordinator(Path(folder) / "coordination.sqlite3")
+            leader = coordinator.claim("late-cache-race-key", lease_seconds=30)
+            self.assertTrue(leader["owner"])
+            coordinator.complete(leader["token"], "just-completed answer")
+
+            late_request = coordinator.claim("late-cache-race-key", lease_seconds=30)
+            self.assertFalse(
+                late_request["owner"],
+                "a request arriving just after completion should consume the short handoff result",
+            )
+            self.assertEqual(
+                coordinator.wait(late_request["token"], timeout=1),
+                "just-completed answer",
+            )
+
+            next_request = coordinator.claim("late-cache-race-key", lease_seconds=30)
+            self.assertTrue(
+                next_request["owner"],
+                "the completed result must not become a persistent hidden answer cache",
+            )
+            coordinator.fail(next_request["token"])
+
+    def test_existing_coordination_database_adds_completed_at_column_safely(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / "coordination.sqlite3"
+            connection = sqlite3.connect(db_path)
+            connection.execute(
+                """
+                CREATE TABLE request_flights (
+                    token TEXT PRIMARY KEY,
+                    request_key TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    answer TEXT,
+                    waiter_count INTEGER NOT NULL DEFAULT 0,
+                    lease_until REAL NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            connection.commit()
+            connection.close()
+
+            coordinator = PersistentRequestCoordinator(db_path)
+            owner = coordinator.claim("schema-upgrade", lease_seconds=30)
+            self.assertTrue(owner["owner"])
+            connection = sqlite3.connect(db_path)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(request_flights)")}
+            connection.close()
+            self.assertIn("completed_at", columns)
+            coordinator.fail(owner["token"])
