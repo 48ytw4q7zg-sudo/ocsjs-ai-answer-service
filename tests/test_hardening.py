@@ -1123,3 +1123,81 @@ class ProviderAndPortableTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ProviderRetryPolicyTests(unittest.TestCase):
+    class FakeHTTPClient:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.calls = 0
+
+        def post(self, *args, **kwargs):
+            self.calls += 1
+            item = self.responses.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        def close(self):
+            pass
+
+    def _request(self):
+        return httpx.Request('POST', 'https://provider.invalid/v1/chat/completions')
+
+    def _success(self):
+        return httpx.Response(200, request=self._request(), json={
+            'choices': [{'finish_reason': 'stop', 'message': {'content': 'synthetic answer'}}]
+        })
+
+    def test_retry_after_seconds_is_honored_for_rate_limit(self):
+        request = self._request()
+        upstream = httpx.Response(429, request=request, headers={'Retry-After': '2'})
+        http = self.FakeHTTPClient([upstream, self._success()])
+        client = OpenAICompatibleClient(
+            'synthetic-key', 'https://provider.invalid/v1', 'openai_chat',
+            max_retries=1, http_client=http,
+        )
+        with patch.object(provider_clients.time, 'sleep') as sleep:
+            result = client.create(
+                model='gpt-4o-mini', max_tokens=64, temperature=0.2,
+                system='synthetic system', messages=[{'role': 'user', 'content': 'synthetic question'}],
+            )
+        self.assertEqual(result.content[0].text, 'synthetic answer')
+        self.assertEqual(http.calls, 2)
+        sleep.assert_called_once_with(2.0)
+
+    def test_retry_after_over_limit_fails_fast_without_retrying_early(self):
+        request = self._request()
+        upstream = httpx.Response(503, request=request, headers={'Retry-After': '120'})
+        http = self.FakeHTTPClient([upstream, self._success()])
+        client = OpenAICompatibleClient(
+            'synthetic-key', 'https://provider.invalid/v1', 'openai_chat',
+            max_retries=2, http_client=http,
+        )
+        with patch.object(provider_clients.time, 'sleep') as sleep:
+            with self.assertRaises(anthropic.APIStatusError):
+                client.create(
+                    model='gpt-4o-mini', max_tokens=64, temperature=0.2,
+                    system='synthetic system', messages=[{'role': 'user', 'content': 'synthetic question'}],
+                )
+        self.assertEqual(http.calls, 1)
+        sleep.assert_not_called()
+
+    def test_network_retry_uses_bounded_equal_jitter(self):
+        http = self.FakeHTTPClient([
+            httpx.ConnectTimeout('synthetic timeout', request=self._request()),
+            self._success(),
+        ])
+        client = OpenAICompatibleClient(
+            'synthetic-key', 'https://provider.invalid/v1', 'openai_chat',
+            max_retries=1, http_client=http,
+        )
+        with patch.object(provider_clients.random, 'uniform', return_value=0.37) as jitter:
+            with patch.object(provider_clients.time, 'sleep') as sleep:
+                result = client.create(
+                    model='gpt-4o-mini', max_tokens=64, temperature=0.2,
+                    system='synthetic system', messages=[{'role': 'user', 'content': 'synthetic question'}],
+                )
+                self.assertEqual(result.content[0].text, 'synthetic answer')
+                jitter.assert_called_once_with(0.25, 0.5)
+                sleep.assert_called_once_with(0.37)
