@@ -1239,6 +1239,21 @@ class ProviderRetryPolicyTests(unittest.TestCase):
 
 
 class ProviderResilienceTests(unittest.TestCase):
+    def test_resilience_limits_reject_bool_float_and_string_coercion(self):
+        for value in (True, False, 1.5, "2", None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    ProviderCircuitBreaker(failure_threshold=value)
+                with self.assertRaises(ValueError):
+                    DailyAiCallBudget().acquire(value)
+                with self.assertRaises(ValueError):
+                    DailyAiCallBudget().snapshot(value)
+
+        for value in (True, "1", float("nan"), float("inf"), 0, -1):
+            with self.subTest(recovery_seconds=value):
+                with self.assertRaises(ValueError):
+                    ProviderCircuitBreaker(recovery_seconds=value)
+
     def test_circuit_breaker_allows_one_half_open_probe_and_recovers(self):
         now = [100.0]
         breaker = ProviderCircuitBreaker(failure_threshold=2, recovery_seconds=10, clock=lambda: now[0])
