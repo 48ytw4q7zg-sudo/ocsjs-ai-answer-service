@@ -339,8 +339,10 @@ class ServiceHardeningTests(unittest.TestCase):
             1,
             "exactly the waiting request should be marked coalesced",
         )
+        with service.rate_limiter._lock:
+            recorded_ai_calls = sum(len(events) for events in service.rate_limiter._events.values())
         self.assertEqual(
-            service.rate_limiter._clients.get('127.0.0.1').count if service.rate_limiter._clients.get('127.0.0.1') else 0,
+            recorded_ai_calls,
             1,
             "the follower should not consume a second per-minute AI-call slot",
         )
