@@ -142,8 +142,7 @@ _runtime_lock = threading.RLock()
 _records_lock = threading.Lock()
 _search_inflight_lock = threading.Lock()
 _search_inflight = {}
-# Bounded local backpressure: in a multi-worker deployment each worker owns its
-# own slots; use a shared queue/semaphore if a deployment-wide cap is required.
+# Fast per-process backpressure; the SQLite lease below also enforces the deployment-wide cap.
 _provider_slots = threading.BoundedSemaphore(Config.MAX_CONCURRENT_PROVIDER_CALLS)
 _SEARCH_INFLIGHT_WAIT_SECONDS = max(120.0, Config.API_TIMEOUT * (Config.API_MAX_RETRIES + 1) * 2 + 30.0)
 cache = None
