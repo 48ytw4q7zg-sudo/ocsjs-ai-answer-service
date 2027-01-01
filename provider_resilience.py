@@ -293,6 +293,11 @@ class PersistentRequestCoordinator:
                         token TEXT NOT NULL UNIQUE,
                         FOREIGN KEY(token) REFERENCES request_flights(token) ON DELETE CASCADE
                     );
+                    CREATE TABLE IF NOT EXISTS provider_slots (
+                        token TEXT PRIMARY KEY,
+                        acquired_at REAL NOT NULL,
+                        lease_until REAL NOT NULL
+                    );
                     """
                 )
                 try:
@@ -467,5 +472,45 @@ class PersistentRequestCoordinator:
             if connection.in_transaction:
                 connection.rollback()
             raise
+        finally:
+            connection.close()
+
+
+    def acquire_provider_slot(self, limit: int, lease_seconds: float = 300.0):
+        """Acquire one deployment-wide Provider slot, or return None when full."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("provider slot limit must be a positive integer")
+        if (isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float))
+                or not math.isfinite(float(lease_seconds)) or lease_seconds <= 0):
+            raise ValueError("lease_seconds must be positive and finite")
+        now = float(self._clock())
+        token = uuid.uuid4().hex
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            # Expire permits left behind by a worker that was killed abruptly.
+            connection.execute("DELETE FROM provider_slots WHERE lease_until <= ?", (now,))
+            count = connection.execute("SELECT COUNT(*) FROM provider_slots").fetchone()[0]
+            if int(count) >= limit:
+                connection.commit()
+                return None
+            connection.execute(
+                "INSERT INTO provider_slots(token, acquired_at, lease_until) VALUES (?, ?, ?)",
+                (token, now, now + float(lease_seconds)),
+            )
+            connection.commit()
+            return token
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def release_provider_slot(self, token: str):
+        """Idempotently release a deployment-wide Provider slot."""
+        connection = self._connect()
+        try:
+            connection.execute("DELETE FROM provider_slots WHERE token=?", (token,))
         finally:
             connection.close()
