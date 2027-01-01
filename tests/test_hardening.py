@@ -91,6 +91,7 @@ class ServiceHardeningTests(unittest.TestCase):
         self.runtime = service.client, service.cache, service._runtime_init_error
         self.breaker = service.provider_breaker
         self.daily_budget = service.daily_ai_budget
+        service.daily_ai_budget = DailyAiCallBudget()
         self.records = list(service.qa_records)
         service.Config.ACCESS_TOKEN = None
         service.Config.ALLOW_REMOTE_WITHOUT_TOKEN = False
@@ -100,7 +101,6 @@ class ServiceHardeningTests(unittest.TestCase):
         service._runtime_init_error = None
         service.rate_limiter.reset()
         service.provider_breaker.reset()
-        service.daily_ai_budget.reset()
         self.http = service.app.test_client()
 
     def tearDown(self):
@@ -1282,6 +1282,50 @@ class ProviderResilienceTests(unittest.TestCase):
         self.assertLessEqual(raised.exception.retry_after_seconds, 2)
         now[0] = datetime_timestamp + 2
         self.assertEqual(budget.acquire(2)["calls"], 1)
+
+    def test_persistent_daily_budget_survives_new_instances(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "daily-budget.sqlite3"
+            now = lambda: 1_735_689_600.0
+            first = DailyAiCallBudget(clock=now, db_path=path)
+            second = DailyAiCallBudget(clock=now, db_path=path)
+
+            self.assertEqual(first.acquire(2)["calls"], 1)
+            self.assertEqual(second.snapshot(2)["calls"], 1)
+            self.assertEqual(second.acquire(2)["calls"], 2)
+            with self.assertRaises(DailyCallLimitExceeded) as raised:
+                DailyAiCallBudget(clock=now, db_path=path).acquire(2)
+            self.assertEqual(raised.exception.used, 2)
+
+    def test_persistent_daily_budget_enforces_limit_across_instances_concurrently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "daily-budget.sqlite3"
+            now = lambda: 1_735_689_600.0
+            budgets = [DailyAiCallBudget(clock=now, db_path=path) for _ in range(8)]
+            # Initialize the shared schema before starting concurrent acquisitions.
+            for budget in budgets:
+                budget.snapshot(7)
+
+            outcomes = []
+            outcomes_lock = threading.Lock()
+
+            def acquire(index):
+                try:
+                    budgets[index % len(budgets)].acquire(7)
+                    result = True
+                except DailyCallLimitExceeded:
+                    result = False
+                with outcomes_lock:
+                    outcomes.append(result)
+
+            workers = [threading.Thread(target=acquire, args=(i,)) for i in range(24)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+
+            self.assertEqual(sum(outcomes), 7)
+            self.assertEqual(budgets[0].snapshot(7)["calls"], 7)
 
     def test_unlimited_daily_budget_tracks_without_rejecting(self):
         budget = DailyAiCallBudget(clock=lambda: 1_735_689_600.0)
