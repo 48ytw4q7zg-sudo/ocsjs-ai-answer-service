@@ -92,12 +92,40 @@ app = Flask(__name__)
 # No CORS wildcard: OCS uses GM_xmlhttpRequest (CORS-exempt); the bundled UI is same-origin.
 app.config['MAX_CONTENT_LENGTH'] = Config.MAX_REQUEST_BYTES
 
+
+def _search_inflight_key(question: str, question_type: str, options: str) -> str:
+    # Share only requests that target the same provider/model/prompt version and
+    # exactly the same normalized question data.
+    payload = json.dumps(
+        [Config.ANTHROPIC_BASE_URL, Config.ANTHROPIC_MODEL, PROMPT_VERSION,
+         question, question_type, options],
+        ensure_ascii=False,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+@app.teardown_request
+def _release_search_inflight(_error=None):
+    token = getattr(g, '_search_inflight_token', None)
+    if token is None:
+        return
+    key, state = token
+    with _search_inflight_lock:
+        if _search_inflight.get(key) is state:
+            del _search_inflight[key]
+    # Followers wake only after the leader's final response path has completed.
+    state['event'].set()
+
 _BROWSER_SESSION_SECONDS = 3600
 _browser_session_secret = secrets.token_bytes(32)
 _browser_session_serializer = URLSafeTimedSerializer(_browser_session_secret, salt='edubrain-browser-v1')
 
 _runtime_lock = threading.RLock()
 _records_lock = threading.Lock()
+_search_inflight_lock = threading.Lock()
+_search_inflight = {}
+_SEARCH_INFLIGHT_WAIT_SECONDS = 120.0
 cache = None
 client = None
 _runtime_init_error = None
@@ -954,6 +982,36 @@ def _search(t_start):
                 logger.info("从缓存获取答案 (耗时: %.2f秒)", time.time() - t_start)
                 return jsonify(_answer_payload(question, answer, question_type, active_model, cached=True, age=age))
 
+        flight_key = _search_inflight_key(question, question_type, options)
+        with _search_inflight_lock:
+            flight = _search_inflight.get(flight_key)
+            if flight is None:
+                flight = {'event': threading.Event(), 'answer': None, 'waiters': 0}
+                _search_inflight[flight_key] = flight
+                is_flight_leader = True
+            else:
+                flight['waiters'] += 1
+                is_flight_leader = False
+
+        if not is_flight_leader:
+            # Do not issue a second billable Provider call when an identical
+            # request is already running. On failure/timeout callers may retry.
+            if not flight['event'].wait(_SEARCH_INFLIGHT_WAIT_SECONDS):
+                response = app.make_response(_error_response(
+                    '相同题目仍在处理中，请稍后重试', 504, 'upstream_timeout'))
+                response.headers['Retry-After'] = '1'
+                return response
+            answer = flight.get('answer')
+            if answer is None:
+                return _error_response('相同题目的上游请求未成功，请稍后重试', 503, 'upstream_error')
+            payload = _answer_payload(question, answer, question_type, active_model, cached=False)
+            payload['coalesced'] = True
+            return jsonify(payload)
+
+        # Flask's teardown hook removes this exact flight and wakes followers on
+        # every return/exception path, including provider errors and client aborts.
+        g._search_inflight_token = (flight_key, flight)
+
         allowed, retry_after = rate_limiter.acquire(_client_key(request), Config.RATE_LIMIT_PER_MINUTE)
         if not allowed:
             response = jsonify({
@@ -986,6 +1044,10 @@ def _search(t_start):
             metrics.incr('uncertain_answers')
             return _error_response('AI 无法确定该题答案，建议换用其他题库或人工作答', 200, 'uncertain_answer')
 
+        # Publish only a complete, validated answer to waiters. If later cache
+        # persistence fails, callers still receive the same answer this request
+        # is already returning; errors before this point wake waiters without it.
+        flight['answer'] = processed_answer
         pending_write = None
         with _runtime_lock:
             if request_cache is cache and request_cache is not None and request_cache_epoch == _cache_epoch:
