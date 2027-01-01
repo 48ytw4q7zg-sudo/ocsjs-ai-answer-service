@@ -1048,17 +1048,14 @@ def _search(t_start):
                 return jsonify(_answer_payload(question, answer, question_type, active_model, cached=True, age=age))
 
         flight_key = _search_inflight_key(question, question_type, options)
-        # A previous leader may have populated cache after this request's first
-        # lookup but before its in-flight entry was removed. Recheck before billing.
-        late_cached = request_cache.get_with_age(question, question_type, options) if request_cache is not None else None
-        if late_cached:
-            answer, age = late_cached
-            return jsonify(_answer_payload(
-                question, answer, question_type, active_model, cached=True, age=age
-            ))
+        # Recheck under the same lock used to claim the local flight. This
+        # closes the cache-write / teardown / new-leader race.
+        late_cached = None
         with _search_inflight_lock:
             flight = _search_inflight.get(flight_key)
-            if flight is None:
+            if flight is None and request_cache is not None:
+                late_cached = request_cache.get_with_age(question, question_type, options)
+            if flight is None and late_cached is None:
                 # Do not let distinct cache-miss questions create an unbounded
                 # number of billable Provider calls. Identical requests still join
                 # their existing flight without consuming another slot.
@@ -1075,9 +1072,17 @@ def _search(t_start):
                 _search_inflight[flight_key] = flight
                 g._search_inflight_token = (flight_key, flight)
                 is_flight_leader = True
+            elif late_cached is not None:
+                is_flight_leader = False
             else:
                 flight['waiters'] += 1
                 is_flight_leader = False
+
+        if late_cached is not None:
+            answer, age = late_cached
+            return jsonify(_answer_payload(
+                question, answer, question_type, active_model, cached=True, age=age
+            ))
 
         if is_flight_leader:
             # The in-memory flight handles same-process callers; this SQLite
