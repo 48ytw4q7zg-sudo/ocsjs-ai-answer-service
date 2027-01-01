@@ -727,18 +727,21 @@ def _first_non_empty_value(values, *keys):
 def build_ai_client():
     if not Config.ANTHROPIC_API_KEY:
         raise ValueError('未配置 AI API 密钥')
+    http_client = _new_provider_http_client()
     if Config.API_PROTOCOL != 'anthropic':
         from provider_clients import OpenAICompatibleClient
-        return OpenAICompatibleClient(
-            api_key=Config.ANTHROPIC_API_KEY, base_url=Config.ANTHROPIC_BASE_URL,
-            protocol=Config.API_PROTOCOL, timeout=Config.API_TIMEOUT,
-            max_retries=Config.API_MAX_RETRIES, reasoning_effort=Config.REASONING_EFFORT,
-        )
-    extra = {}
+        try:
+            return OpenAICompatibleClient(
+                api_key=Config.ANTHROPIC_API_KEY, base_url=Config.ANTHROPIC_BASE_URL,
+                protocol=Config.API_PROTOCOL, timeout=Config.API_TIMEOUT,
+                max_retries=Config.API_MAX_RETRIES, reasoning_effort=Config.REASONING_EFFORT,
+                http_client=http_client,
+            )
+        except Exception:
+            http_client.close()
+            raise
+    extra = {'http_client': http_client}
     if Config.IS_PORTABLE:
-        import certifi
-        extra['http_client'] = anthropic.DefaultHttpxClient(
-            verify=ssl.create_default_context(cafile=certifi.where()), trust_env=False)
         # Explicit auth and public header omissions are per-client settings;
         # the host environment is never temporarily rewritten.
         extra['auth_token'] = ''
@@ -752,7 +755,7 @@ def build_ai_client():
             **extra,
         )
     except Exception:
-        _close_ai_client(extra.get('http_client'))
+        _close_ai_client(http_client)
         raise
 
 
@@ -852,7 +855,7 @@ def _call_ai(prompt: str, max_tokens=None):
                 current_prompt = prompt
             current_temperature = _temperature_for(question_type, attempt, base_temperature)
             provider_breaker.before_call()
-                    daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
+            daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
             metrics.incr('ai_calls')
             _provider_budget_state.initial_attempt_prepaid = True
             with _client_lease() as (active_client, active_model):
@@ -1045,6 +1048,14 @@ def _search(t_start):
                 return jsonify(_answer_payload(question, answer, question_type, active_model, cached=True, age=age))
 
         flight_key = _search_inflight_key(question, question_type, options)
+        # A previous leader may have populated cache after this request's first
+        # lookup but before its in-flight entry was removed. Recheck before billing.
+        late_cached = request_cache.get_with_age(question, question_type, options) if request_cache is not None else None
+        if late_cached:
+            answer, age = late_cached
+            return jsonify(_answer_payload(
+                question, answer, question_type, active_model, cached=True, age=age
+            ))
         with _search_inflight_lock:
             flight = _search_inflight.get(flight_key)
             if flight is None:
