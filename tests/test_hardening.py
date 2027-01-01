@@ -5,6 +5,7 @@ All fixtures are synthetic; no provider account, .env value or cc-switch setting
 """
 import json
 import logging
+import multiprocessing
 import math
 import os
 import random
@@ -56,6 +57,12 @@ from utils import (
 )
 
 REMOTE = {'REMOTE_ADDR': '192.168.1.20'}
+
+
+def _child_observes_process_local_flight(key, output):
+    # Spawn imports a fresh service module: the in-memory single-flight table is not shared.
+    output.put(key in service._search_inflight)
+
 
 
 def text_response(text='complete answer'):
@@ -411,6 +418,172 @@ class ServiceHardeningTests(unittest.TestCase):
             "failed in-flight requests must not populate the answer cache",
         )
         self.assertEqual(service._search_inflight, {}, "failed flight state must be removed")
+
+
+    def test_singleflight_follower_times_out_without_triggering_a_second_provider_call(self):
+        service.Config.RATE_LIMIT_PER_MINUTE = 60
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        responses = {}
+        calls = []
+
+        def slow_provider(prompt):
+            calls.append(str(prompt))
+            provider_started.set()
+            if not release_provider.wait(5):
+                raise AssertionError("test did not release the synthetic provider")
+            return "B"
+
+        def send_request(name):
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': 'singleflight timeout fixture',
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                responses[name] = (response.status_code, response.get_json(), response.headers)
+
+        leader = threading.Thread(target=send_request, args=('leader',))
+        follower = threading.Thread(target=send_request, args=('follower',))
+        with patch.object(service, '_SEARCH_INFLIGHT_WAIT_SECONDS', 0.2), \
+                patch.object(service, '_call_ai', side_effect=slow_provider):
+            leader.start()
+            self.assertTrue(provider_started.wait(2))
+            follower.start()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with service._search_inflight_lock:
+                    joined = any(state['waiters'] >= 1 for state in service._search_inflight.values())
+                if joined:
+                    break
+                time.sleep(0.005)
+            self.assertTrue(joined, "follower must join the leader before its bounded wait expires")
+            follower.join(3)
+            self.assertFalse(follower.is_alive())
+            release_provider.set()
+            leader.join(5)
+
+        self.assertFalse(leader.is_alive())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(responses['follower'][0], 504)
+        self.assertEqual(responses['follower'][1]['error_code'], 'upstream_timeout')
+        self.assertEqual(responses['follower'][2]['Retry-After'], '1')
+        self.assertEqual(responses['leader'][0], 200)
+        self.assertEqual(service._search_inflight, {})
+
+    def test_cancelled_provider_leader_wakes_waiters_and_releases_flight(self):
+        from concurrent.futures import CancelledError
+
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        responses = {}
+
+        def cancelled_provider(_prompt):
+            provider_started.set()
+            if not release_provider.wait(5):
+                raise AssertionError("test did not release the cancelled provider")
+            raise CancelledError("synthetic provider request cancellation")
+
+        def send_request(name):
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': 'singleflight cancellation fixture',
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                responses[name] = (response.status_code, response.get_json())
+
+        leader = threading.Thread(target=send_request, args=('leader',))
+        follower = threading.Thread(target=send_request, args=('follower',))
+        with patch.object(service, '_call_ai', side_effect=cancelled_provider):
+            leader.start()
+            self.assertTrue(provider_started.wait(2))
+            follower.start()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with service._search_inflight_lock:
+                    joined = any(state['waiters'] >= 1 for state in service._search_inflight.values())
+                if joined:
+                    break
+                time.sleep(0.005)
+            self.assertTrue(joined, "follower must be waiting before the leader is cancelled")
+            release_provider.set()
+            leader.join(5)
+            follower.join(5)
+
+        self.assertFalse(leader.is_alive())
+        self.assertFalse(follower.is_alive())
+        self.assertEqual(responses['leader'][0], 500)
+        self.assertEqual(responses['follower'][0], 503)
+        self.assertEqual(responses['follower'][1]['error_code'], 'upstream_error')
+        self.assertEqual(service._search_inflight, {})
+        self.assertIsNone(service.cache.get(
+            'singleflight cancellation fixture', 'single', 'A. Alpha\\nB. Beta'))
+
+    def test_singleflight_registry_is_process_local_not_cross_worker_coordination(self):
+        key = 'cross-process-fixture-only'
+        marker_state = {'event': threading.Event(), 'answer': None, 'waiters': 0}
+        with service._search_inflight_lock:
+            self.assertNotIn(key, service._search_inflight)
+            service._search_inflight[key] = marker_state
+        context = multiprocessing.get_context('spawn')
+        output = context.Queue()
+        process = context.Process(target=_child_observes_process_local_flight, args=(key, output))
+        try:
+            process.start()
+            child_observed = output.get(timeout=15)
+            process.join(15)
+            self.assertEqual(process.exitcode, 0)
+            self.assertFalse(child_observed,
+                "the local Event/dict do not coordinate identical requests across worker processes")
+            with service._search_inflight_lock:
+                self.assertIn(key, service._search_inflight)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+            output.close()
+            with service._search_inflight_lock:
+                service._search_inflight.pop(key, None)
+
+    def test_config_reload_rolls_back_partial_configuration_and_preserves_live_client(self):
+        service.Config.ANTHROPIC_MODEL = 'stable-model-before-reload'
+        original_client = service.client
+
+        def partial_reload():
+            service.Config.ANTHROPIC_MODEL = 'partially-applied-model'
+            service.Config.ANTHROPIC_BASE_URL = 'http://provider.invalid/partial'
+            return True
+
+        with patch.object(service, 'reload_config', side_effect=partial_reload), \
+                patch.object(service, '_runtime_initialize', side_effect=RuntimeError('synthetic rebuild failure')):
+            response = self.http.post('/api/config/reload')
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.get_json()['error_code'], 'reload_failed')
+        self.assertEqual(service.Config.ANTHROPIC_MODEL, 'stable-model-before-reload')
+        self.assertIs(service.client, original_client)
+
+    def test_config_reload_publishes_new_model_only_after_runtime_rebuild(self):
+        service.Config.ANTHROPIC_MODEL = 'old-runtime-model'
+        replacement_client = RecordingClient()
+
+        def reload_configuration():
+            service.Config.ANTHROPIC_MODEL = 'new-runtime-model'
+            service.Config.CONFIG_SOURCE = 'ccswitch'
+            return True
+
+        def rebuild_runtime():
+            service.client = replacement_client
+
+        with patch.object(service, 'reload_config', side_effect=reload_configuration), \
+                patch.object(service, '_runtime_initialize', side_effect=rebuild_runtime):
+            response = self.http.post('/api/config/reload')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()['success'])
+        self.assertEqual(response.get_json()['model'], 'new-runtime-model')
+        self.assertIs(service.client, replacement_client)
 
     def test_rate_limit_counts_ai_calls_but_not_cache_hits(self):
         service.Config.RATE_LIMIT_PER_MINUTE = 2
