@@ -895,7 +895,6 @@ def _call_ai(prompt: str, max_tokens=None):
             provider_breaker.before_call()
             daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
             metrics.incr('ai_calls')
-            _provider_budget_state.initial_attempt_prepaid = True
             with _client_lease() as (active_client, active_model):
                 create_message = active_client.messages.create
                 parameters = inspect.signature(create_message).parameters
@@ -907,6 +906,7 @@ def _call_ai(prompt: str, max_tokens=None):
                 # SDKs that removed temperature must not receive it.
                 if 'temperature' in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
                     message_arguments['temperature'] = current_temperature
+                _provider_budget_state.initial_attempt_prepaid = True
                 try:
                     response = create_message(**message_arguments)
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
