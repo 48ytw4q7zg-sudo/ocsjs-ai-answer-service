@@ -917,6 +917,9 @@ def _search(t_start):
             logger.warning("未提供问题内容")
             return _error_response('未提供问题内容', 400, 'missing_question')
 
+        if options is not None and not isinstance(options, (str, list, tuple, dict)):
+            return _error_response('选项内容格式不正确', 400, 'invalid_options')
+
         question_type = normalize_question_type(question_type)
         if question_type and question_type not in KNOWN_QUESTION_TYPES:
             # 未知题型按通用题目处理，响应里的 type 回显规范化后的结果，便于和 OCS 对账。
