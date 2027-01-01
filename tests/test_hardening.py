@@ -1808,3 +1808,64 @@ class PersistentRequestCoordinatorTests(unittest.TestCase):
             self.assertTrue(replacement["owner"])
             self.assertIsNone(coordinator.wait(follower["token"], timeout=0.1))
             coordinator.fail(replacement["token"])
+
+
+
+def _child_try_shared_provider_slot(db_path, result_queue):
+    coordinator = PersistentRequestCoordinator(db_path)
+    token = coordinator.acquire_provider_slot(limit=1, lease_seconds=30)
+    result_queue.put(token is not None)
+    if token is not None:
+        coordinator.release_provider_slot(token)
+
+
+class PersistentProviderSlotTests(unittest.TestCase):
+    def test_provider_concurrency_limit_is_shared_across_spawned_processes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = str(Path(folder) / "request-coordination.sqlite3")
+            coordinator = PersistentRequestCoordinator(db_path)
+            leader_token = coordinator.acquire_provider_slot(limit=1, lease_seconds=30)
+            self.assertIsNotNone(leader_token)
+
+            context = multiprocessing.get_context("spawn")
+            result_queue = context.Queue()
+
+            def run_child():
+                process = context.Process(
+                    target=_child_try_shared_provider_slot,
+                    args=(db_path, result_queue),
+                )
+                process.start()
+                process.join(10)
+                self.assertEqual(process.exitcode, 0)
+                return result_queue.get(timeout=2)
+
+            try:
+                self.assertFalse(
+                    run_child(),
+                    "a second worker must not exceed the deployment-wide Provider slot limit",
+                )
+                coordinator.release_provider_slot(leader_token)
+                self.assertTrue(
+                    run_child(),
+                    "a waiting worker must be able to acquire a slot after release",
+                )
+            finally:
+                coordinator.release_provider_slot(leader_token)
+                result_queue.close()
+
+    def test_provider_slot_lease_expires_after_worker_crash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = [1_735_689_600.0]
+            coordinator = PersistentRequestCoordinator(
+                Path(folder) / "request-coordination.sqlite3",
+                clock=lambda: now[0],
+            )
+            first = coordinator.acquire_provider_slot(limit=1, lease_seconds=5)
+            self.assertIsNotNone(first)
+            self.assertIsNone(coordinator.acquire_provider_slot(limit=1, lease_seconds=5))
+
+            now[0] += 6
+            recovered = coordinator.acquire_provider_slot(limit=1, lease_seconds=5)
+            self.assertIsNotNone(recovered)
+            coordinator.release_provider_slot(recovered)
