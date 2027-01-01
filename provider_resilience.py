@@ -20,11 +20,14 @@ class ProviderCircuitBreaker:
     """Closed -> open -> single-probe half-open state machine."""
 
     def __init__(self, failure_threshold: int = 5, recovery_seconds: float = 30.0, clock=time.monotonic):
-        if isinstance(failure_threshold, bool) or int(failure_threshold) < 1:
+        if isinstance(failure_threshold, bool) or not isinstance(failure_threshold, int) or failure_threshold < 1:
             raise ValueError("failure_threshold must be a positive integer")
-        if isinstance(recovery_seconds, bool) or not math.isfinite(float(recovery_seconds)) or recovery_seconds <= 0:
+        if (isinstance(recovery_seconds, bool)
+                or not isinstance(recovery_seconds, (int, float))
+                or not math.isfinite(float(recovery_seconds))
+                or recovery_seconds <= 0):
             raise ValueError("recovery_seconds must be positive and finite")
-        self.failure_threshold = int(failure_threshold)
+        self.failure_threshold = failure_threshold
         self.recovery_seconds = float(recovery_seconds)
         self._clock = clock
         self._lock = threading.Lock()
@@ -89,6 +92,12 @@ class DailyCallLimitExceeded(RuntimeError):
         self.limit = limit
         self.retry_after_seconds = max(1, int(retry_after_seconds))
         super().__init__("Daily AI call budget exhausted")
+
+
+def _validate_non_negative_integer(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
 
 
 class DailyAiCallBudget:
@@ -165,9 +174,7 @@ class DailyAiCallBudget:
             connection.close()
 
     def acquire(self, limit: int = 0) -> dict:
-        if isinstance(limit, bool) or int(limit) < 0:
-            raise ValueError("daily AI call limit must be a non-negative integer")
-        limit = int(limit)
+        limit = _validate_non_negative_integer(limit, "daily AI call limit")
         day, retry_after = self._current_day()
 
         if self._db_path is None:
@@ -217,9 +224,7 @@ class DailyAiCallBudget:
             connection.close()
 
     def snapshot(self, limit: int = 0) -> dict:
-        if isinstance(limit, bool) or int(limit) < 0:
-            raise ValueError("daily AI call limit must be a non-negative integer")
-        limit = int(limit)
+        limit = _validate_non_negative_integer(limit, "daily AI call limit")
         day, retry_after = self._current_day()
         if self._db_path is not None:
             calls = self._persistent_count(day)
