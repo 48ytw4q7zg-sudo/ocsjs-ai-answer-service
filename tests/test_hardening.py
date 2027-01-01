@@ -1134,9 +1134,9 @@ class ServiceHardeningTests(unittest.TestCase):
         service.Config.API_PROTOCOL = "anthropic"
         transport = Mock()
         built_client = object()
-        with patch.object(service.anthropic, "DefaultHttpxClient", return_value=transport) as factory, \\
-                patch.object(service.anthropic, "Anthropic", return_value=built_client) as constructor:
-            result = service.build_ai_client()
+        with patch.object(service.anthropic, "DefaultHttpxClient", return_value=transport) as factory:
+            with patch.object(service.anthropic, "Anthropic", return_value=built_client) as constructor:
+                result = service.build_ai_client()
 
         self.assertIs(result, built_client)
         kwargs = factory.call_args.kwargs
