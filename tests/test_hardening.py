@@ -1950,6 +1950,41 @@ class PersistentRequestCoordinatorTests(unittest.TestCase):
             self.assertTrue(replacement["owner"])
             coordinator.fail(replacement["token"])
 
+    def test_existing_follower_exits_when_leader_lease_expires_without_a_new_claim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = [1_735_689_600.0]
+            poll_started = threading.Event()
+
+            def clock():
+                poll_started.set()
+                return now[0]
+
+            coordinator = PersistentRequestCoordinator(
+                Path(folder) / "requests.sqlite3",
+                clock=clock,
+                poll_interval=0.01,
+            )
+            owner = coordinator.claim("crashed-leader-flight", lease_seconds=5)
+            follower = coordinator.claim("crashed-leader-flight", lease_seconds=5)
+            self.assertTrue(owner["owner"])
+            self.assertFalse(follower["owner"])
+
+            poll_started.clear()
+            with __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=1) as pool:
+                waiting = pool.submit(coordinator.wait, follower["token"], timeout=2.0)
+                self.assertTrue(poll_started.wait(1), "follower never began polling the shared lease")
+                # Simulate the leader process dying: no complete/fail/teardown call
+                # occurs, and critically no new request calls claim().
+                now[0] += 6
+                self.assertIsNone(
+                    waiting.result(timeout=1),
+                    "the existing follower should observe lease expiry and stop waiting promptly",
+                )
+
+            replacement = coordinator.claim("crashed-leader-flight", lease_seconds=30)
+            self.assertTrue(replacement["owner"])
+            coordinator.fail(replacement["token"])
+
     def test_expired_worker_lease_allows_a_new_leader(self):
         with tempfile.TemporaryDirectory() as folder:
             now = [1_735_689_600.0]
