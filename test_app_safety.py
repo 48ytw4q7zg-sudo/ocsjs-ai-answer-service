@@ -89,6 +89,22 @@ class AppSafetyTests(unittest.TestCase):
         self.assertEqual(data["config_source"], app_module.Config.CONFIG_SOURCE)
         self.assertIs(app_module.client, replacement_client)
 
+    def test_runtime_error_diagnostic_redacts_configured_and_header_credentials(self):
+        original_key = app_module.Config.ANTHROPIC_API_KEY
+        app_module.Config.ANTHROPIC_API_KEY = "SYNTHETIC-API-KEY-DO-NOT-LOG"
+        try:
+            detail = app_module._safe_runtime_error_detail(TypeError(
+                "unexpected keyword argument; api_key=SYNTHETIC-API-KEY-DO-NOT-LOG; "
+                "Authorization: Bearer BEARER-SECRET-DO-NOT-LOG"
+            ))
+        finally:
+            app_module.Config.ANTHROPIC_API_KEY = original_key
+
+        self.assertNotIn("SYNTHETIC-API-KEY-DO-NOT-LOG", detail)
+        self.assertNotIn("BEARER-SECRET-DO-NOT-LOG", detail)
+        self.assertIn("unexpected keyword argument", detail)
+        self.assertIn("<redacted>", detail)
+
     def test_setup_logger_does_not_duplicate_messages_through_root_logger(self):
         with tempfile.TemporaryDirectory() as log_dir:
             logger = setup_logger(

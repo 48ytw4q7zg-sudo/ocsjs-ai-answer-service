@@ -5,6 +5,7 @@ All fixtures are synthetic; no provider account, .env value or cc-switch setting
 """
 import json
 import logging
+import multiprocessing
 import math
 import os
 import random
@@ -33,7 +34,14 @@ import portable_controller
 import provider_clients
 import source_launcher
 from portable_settings import PreferenceError, Preferences, ProfileStore
-from provider_clients import OpenAICompatibleClient
+from provider_clients import IncompleteResponseError, OpenAICompatibleClient, ProviderResponseError
+from provider_resilience import (
+    CircuitOpenError,
+    DailyAiCallBudget,
+    DailyCallLimitExceeded,
+    ProviderCircuitBreaker,
+    PersistentRequestCoordinator,
+)
 from utils import (
     PersistentAnswerStore,
     PromptText,
@@ -50,6 +58,12 @@ from utils import (
 )
 
 REMOTE = {'REMOTE_ADDR': '192.168.1.20'}
+
+
+def _child_observes_process_local_flight(key, output):
+    # Spawn imports a fresh service module: the in-memory single-flight table is not shared.
+    output.put(key in service._search_inflight)
+
 
 
 def text_response(text='complete answer'):
@@ -83,6 +97,11 @@ class ServiceHardeningTests(unittest.TestCase):
     def setUp(self):
         self.config = {key: value for key, value in vars(service.Config).items() if key.isupper()}
         self.runtime = service.client, service.cache, service._runtime_init_error
+        self.breaker = service.provider_breaker
+        self.daily_budget = service.daily_ai_budget
+        self.provider_slots = service._provider_slots
+        service._provider_slots = threading.BoundedSemaphore(service.Config.MAX_CONCURRENT_PROVIDER_CALLS)
+        service.daily_ai_budget = DailyAiCallBudget()
         self.records = list(service.qa_records)
         service.Config.ACCESS_TOKEN = None
         service.Config.ALLOW_REMOTE_WITHOUT_TOKEN = False
@@ -91,12 +110,16 @@ class ServiceHardeningTests(unittest.TestCase):
         service.cache = SimpleCache(60)
         service._runtime_init_error = None
         service.rate_limiter.reset()
+        service.provider_breaker.reset()
         self.http = service.app.test_client()
 
     def tearDown(self):
         for key, value in self.config.items():
             setattr(service.Config, key, value)
         service.client, service.cache, service._runtime_init_error = self.runtime
+        service.provider_breaker = self.breaker
+        service.daily_ai_budget = self.daily_budget
+        service._provider_slots = self.provider_slots
         service.qa_records.clear()
         service.qa_records.extend(self.records)
         service.rate_limiter.reset()
@@ -248,6 +271,375 @@ class ServiceHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.get_json()['error_code'], 'options_too_large')
         call_ai.assert_not_called()
+
+    def test_json_question_rejects_numeric_scalars_without_calling_ai(self):
+        with patch.object(service, '_call_ai') as call_ai:
+            for value in (123, 12.5, True, {'nested': 'value'}, ['not', 'text']):
+                with self.subTest(value=value):
+                    response = self.http.post('/api/search', json={'title': value})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.get_json()['error_code'], 'invalid_question')
+        call_ai.assert_not_called()
+
+    def test_json_options_rejects_numeric_scalars_without_calling_ai(self):
+        with patch.object(service, '_call_ai') as call_ai:
+            for value in (123, 12.5, True):
+                with self.subTest(value=value):
+                    response = self.http.post('/api/search', json={'title': 'question', 'options': value})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.get_json()['error_code'], 'invalid_options')
+        call_ai.assert_not_called()
+
+    def test_concurrent_identical_questions_share_one_provider_call(self):
+        service.Config.RATE_LIMIT_PER_MINUTE = 1
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        calls = []
+        calls_lock = threading.Lock()
+        responses = []
+        responses_lock = threading.Lock()
+
+        def slow_provider(prompt):
+            with calls_lock:
+                calls.append(str(prompt))
+            provider_started.set()
+            if not release_provider.wait(5):
+                raise AssertionError("test did not release the synthetic provider")
+            return "B"
+
+        def send_request():
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': 'shared concurrent question',
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                with responses_lock:
+                    responses.append((response.status_code, response.get_json()))
+
+        leader = threading.Thread(target=send_request)
+        follower = threading.Thread(target=send_request)
+        with patch.object(service, '_call_ai', side_effect=slow_provider):
+            leader.start()
+            self.assertTrue(provider_started.wait(2), "leader should enter the synthetic provider")
+            follower.start()
+
+            deadline = time.monotonic() + 2
+            follower_registered = False
+            while time.monotonic() < deadline:
+                with service._search_inflight_lock:
+                    follower_registered = any(
+                        state['waiters'] >= 1 for state in service._search_inflight.values()
+                    )
+                if follower_registered:
+                    break
+                time.sleep(0.005)
+            self.assertTrue(follower_registered, "second request should join the existing in-flight key")
+            release_provider.set()
+            leader.join(5)
+            follower.join(5)
+
+        self.assertFalse(leader.is_alive())
+        self.assertFalse(follower.is_alive())
+        self.assertEqual(len(calls), 1, "identical concurrent requests must make one billable Provider call")
+        self.assertEqual(len(responses), 2)
+        self.assertEqual([status for status, _payload in responses], [200, 200])
+        self.assertEqual({payload['answer'] for _status, payload in responses}, {'Beta'})
+        self.assertEqual(
+            sum(bool(payload.get('coalesced')) for _status, payload in responses),
+            1,
+            "exactly the waiting request should be marked coalesced",
+        )
+        with service.rate_limiter._lock:
+            recorded_ai_calls = sum(len(events) for events in service.rate_limiter._events.values())
+        self.assertEqual(
+            recorded_ai_calls,
+            1,
+            "the follower should not consume a second per-minute AI-call slot",
+        )
+        self.assertEqual(service._search_inflight, {}, "completed flight state must be removed")
+
+    def test_concurrent_identical_question_failure_wakes_waiters_and_clears_flight(self):
+        service.Config.RATE_LIMIT_PER_MINUTE = 1
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        calls = []
+        calls_lock = threading.Lock()
+        responses = []
+        responses_lock = threading.Lock()
+
+        def failing_provider(prompt):
+            with calls_lock:
+                calls.append(str(prompt))
+            provider_started.set()
+            if not release_provider.wait(5):
+                raise AssertionError("test did not release the synthetic provider")
+            raise RuntimeError("synthetic provider failure")
+
+        def send_request():
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': 'shared failing concurrent question',
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                with responses_lock:
+                    responses.append((response.status_code, response.get_json()))
+
+        leader = threading.Thread(target=send_request)
+        follower = threading.Thread(target=send_request)
+        with patch.object(service, '_call_ai', side_effect=failing_provider):
+            leader.start()
+            self.assertTrue(provider_started.wait(2), "leader should enter the synthetic provider")
+            follower.start()
+
+            deadline = time.monotonic() + 2
+            follower_registered = False
+            while time.monotonic() < deadline:
+                with service._search_inflight_lock:
+                    follower_registered = any(
+                        state['waiters'] >= 1 for state in service._search_inflight.values()
+                    )
+                if follower_registered:
+                    break
+                time.sleep(0.005)
+            self.assertTrue(follower_registered, "second request should join the existing in-flight key")
+            release_provider.set()
+            leader.join(5)
+            follower.join(5)
+
+        self.assertFalse(leader.is_alive())
+        self.assertFalse(follower.is_alive())
+        self.assertEqual(len(calls), 1, "failed concurrent requests must still issue one provider call")
+        self.assertEqual(len(responses), 2)
+        self.assertEqual([status for status, _payload in responses], [503, 503])
+        self.assertEqual(
+            {payload['error_code'] for _status, payload in responses},
+            {'runtime_unavailable', 'upstream_error'},
+        )
+        self.assertIsNone(
+            service.cache.get('shared failing concurrent question', 'single', 'A. Alpha\\nB. Beta'),
+            "failed in-flight requests must not populate the answer cache",
+        )
+        self.assertEqual(service._search_inflight, {}, "failed flight state must be removed")
+
+
+    def test_singleflight_follower_times_out_without_triggering_a_second_provider_call(self):
+        service.Config.RATE_LIMIT_PER_MINUTE = 60
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        responses = {}
+        calls = []
+
+        def slow_provider(prompt):
+            calls.append(str(prompt))
+            provider_started.set()
+            if not release_provider.wait(5):
+                raise AssertionError("test did not release the synthetic provider")
+            return "B"
+
+        def send_request(name):
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': 'singleflight timeout fixture',
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                responses[name] = (response.status_code, response.get_json(), response.headers)
+
+        leader = threading.Thread(target=send_request, args=('leader',))
+        follower = threading.Thread(target=send_request, args=('follower',))
+        with patch.object(service, '_SEARCH_INFLIGHT_WAIT_SECONDS', 0.2), \
+                patch.object(service, '_call_ai', side_effect=slow_provider):
+            leader.start()
+            self.assertTrue(provider_started.wait(2))
+            follower.start()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with service._search_inflight_lock:
+                    joined = any(state['waiters'] >= 1 for state in service._search_inflight.values())
+                if joined:
+                    break
+                time.sleep(0.005)
+            self.assertTrue(joined, "follower must join the leader before its bounded wait expires")
+            follower.join(3)
+            self.assertFalse(follower.is_alive())
+            release_provider.set()
+            leader.join(5)
+
+        self.assertFalse(leader.is_alive())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(responses['follower'][0], 504)
+        self.assertEqual(responses['follower'][1]['error_code'], 'upstream_timeout')
+        self.assertEqual(responses['follower'][2]['Retry-After'], '1')
+        self.assertEqual(responses['leader'][0], 200)
+        self.assertEqual(service._search_inflight, {})
+
+    def test_cancelled_provider_leader_wakes_waiters_and_releases_flight(self):
+        from concurrent.futures import CancelledError
+
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        responses = {}
+
+        def cancelled_provider(_prompt):
+            provider_started.set()
+            if not release_provider.wait(5):
+                raise AssertionError("test did not release the cancelled provider")
+            raise CancelledError("synthetic provider request cancellation")
+
+        def send_request(name):
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': 'singleflight cancellation fixture',
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                responses[name] = (response.status_code, response.get_json())
+
+        leader = threading.Thread(target=send_request, args=('leader',))
+        follower = threading.Thread(target=send_request, args=('follower',))
+        with patch.object(service, '_call_ai', side_effect=cancelled_provider):
+            leader.start()
+            self.assertTrue(provider_started.wait(2))
+            follower.start()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with service._search_inflight_lock:
+                    joined = any(state['waiters'] >= 1 for state in service._search_inflight.values())
+                if joined:
+                    break
+                time.sleep(0.005)
+            self.assertTrue(joined, "follower must be waiting before the leader is cancelled")
+            release_provider.set()
+            leader.join(5)
+            follower.join(5)
+
+        self.assertFalse(leader.is_alive())
+        self.assertFalse(follower.is_alive())
+        self.assertEqual(responses['leader'][0], 500)
+        self.assertEqual(responses['follower'][0], 503)
+        self.assertEqual(responses['follower'][1]['error_code'], 'upstream_error')
+        self.assertEqual(service._search_inflight, {})
+        self.assertIsNone(service.cache.get(
+            'singleflight cancellation fixture', 'single', 'A. Alpha\\nB. Beta'))
+
+    def test_in_memory_singleflight_registry_is_only_the_worker_local_fast_path(self):
+        key = 'cross-process-fixture-only'
+        marker_state = {'event': threading.Event(), 'answer': None, 'waiters': 0}
+        with service._search_inflight_lock:
+            self.assertNotIn(key, service._search_inflight)
+            service._search_inflight[key] = marker_state
+        context = multiprocessing.get_context('spawn')
+        output = context.Queue()
+        process = context.Process(target=_child_observes_process_local_flight, args=(key, output))
+        try:
+            process.start()
+            child_observed = output.get(timeout=15)
+            process.join(15)
+            self.assertEqual(process.exitcode, 0)
+            self.assertFalse(child_observed,
+                "the worker-local Event/dict remains local; PersistentRequestCoordinator covers cross-worker requests")
+            with service._search_inflight_lock:
+                self.assertIn(key, service._search_inflight)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+            output.close()
+            with service._search_inflight_lock:
+                service._search_inflight.pop(key, None)
+
+    def test_config_reload_rolls_back_partial_configuration_and_preserves_live_client(self):
+        service.Config.ANTHROPIC_MODEL = 'stable-model-before-reload'
+        original_client = service.client
+
+        def partial_reload():
+            service.Config.ANTHROPIC_MODEL = 'partially-applied-model'
+            service.Config.ANTHROPIC_BASE_URL = 'http://provider.invalid/partial'
+            return True
+
+        with patch.object(service, 'reload_config', side_effect=partial_reload), \
+                patch.object(service, '_runtime_initialize', side_effect=RuntimeError('synthetic rebuild failure')):
+            response = self.http.post('/api/config/reload')
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.get_json()['error_code'], 'reload_failed')
+        self.assertEqual(service.Config.ANTHROPIC_MODEL, 'stable-model-before-reload')
+        self.assertIs(service.client, original_client)
+
+    def test_config_reload_publishes_new_model_only_after_runtime_rebuild(self):
+        service.Config.ANTHROPIC_MODEL = 'old-runtime-model'
+        replacement_client = RecordingClient()
+
+        def reload_configuration():
+            service.Config.ANTHROPIC_MODEL = 'new-runtime-model'
+            service.Config.CONFIG_SOURCE = 'ccswitch'
+            return True
+
+        def rebuild_runtime():
+            service.client = replacement_client
+
+        with patch.object(service, 'reload_config', side_effect=reload_configuration), \
+                patch.object(service, '_runtime_initialize', side_effect=rebuild_runtime):
+            response = self.http.post('/api/config/reload')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()['success'])
+        self.assertEqual(response.get_json()['model'], 'new-runtime-model')
+        self.assertIs(service.client, replacement_client)
+
+    def test_distinct_questions_are_rejected_when_provider_concurrency_budget_is_full(self):
+        provider_started = threading.Event()
+        release_provider = threading.Event()
+        calls = []
+
+        def slow_provider(prompt):
+            calls.append(str(prompt))
+            if len(calls) == 1:
+                provider_started.set()
+                if not release_provider.wait(5):
+                    raise AssertionError("test did not release the synthetic provider")
+            return "B"
+
+        def send_request(question, target):
+            with service.app.test_client() as client:
+                response = client.post('/api/search', json={
+                    'title': question,
+                    'type': 'single',
+                    'options': ['A. Alpha', 'B. Beta'],
+                })
+                target.append(response)
+
+        service._provider_slots = threading.BoundedSemaphore(1)
+        leader_responses = []
+        with patch.object(service, '_call_ai', side_effect=slow_provider):
+            leader = threading.Thread(
+                target=send_request, args=('provider concurrency leader', leader_responses))
+            leader.start()
+            self.assertTrue(provider_started.wait(2))
+
+            busy_responses = []
+            send_request('provider concurrency overflow', busy_responses)
+            self.assertEqual(busy_responses[0].status_code, 503)
+            self.assertEqual(busy_responses[0].get_json()['error_code'], 'provider_busy')
+            self.assertEqual(busy_responses[0].headers['Retry-After'], '1')
+            self.assertEqual(len(calls), 1, "the rejected request must not call the Provider")
+
+            release_provider.set()
+            leader.join(5)
+            self.assertFalse(leader.is_alive())
+            self.assertEqual(leader_responses[0].status_code, 200)
+
+            followup = []
+            send_request('provider concurrency after release', followup)
+            self.assertEqual(followup[0].status_code, 200)
+            self.assertEqual(len(calls), 2)
+
+        self.assertEqual(service._search_inflight, {})
+        self.assertTrue(service._provider_slots.acquire(blocking=False),
+                        "the leader must release its slot on teardown")
+        service._provider_slots.release()
 
     def test_rate_limit_counts_ai_calls_but_not_cache_hits(self):
         service.Config.RATE_LIMIT_PER_MINUTE = 2
@@ -583,6 +975,188 @@ class ServiceHardeningTests(unittest.TestCase):
             self.assertTrue(config.reload_config())
         self.assertEqual(reader.call_count, 2)
         self.assertEqual(service.Config.ANTHROPIC_MODEL, 'retried-model')
+
+
+    def test_provider_circuit_breaks_after_retryable_upstream_failures(self):
+        service.provider_breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
+        client = RecordingClient(error=status_error(500))
+        service.client = client
+        with patch.object(service.time, 'sleep', return_value=None):
+            response = self.http.post('/api/search', json={'title': 'provider breaker fixture'})
+        self.assertEqual(len(client.calls), 1, 'second application-level retry must be stopped by the open circuit')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()['error_code'], 'provider_circuit_open')
+        self.assertEqual(response.headers['Retry-After'], '30')
+
+    def test_daily_ai_call_budget_blocks_new_upstream_attempts(self):
+        service.daily_ai_budget = DailyAiCallBudget()
+        service.Config.MAX_DAILY_AI_CALLS = 1
+        first = self.http.post('/api/search', json={'title': 'first paid fixture'})
+        second = self.http.post('/api/search', json={'title': 'second paid fixture'})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(second.get_json()['error_code'], 'daily_ai_budget_exhausted')
+        self.assertGreater(int(second.headers['Retry-After']), 0)
+
+
+
+    def test_sdk_internal_retries_are_each_charged_before_the_http_request(self):
+        service.daily_ai_budget = DailyAiCallBudget()
+        service.Config.MAX_DAILY_AI_CALLS = 1
+        service.daily_ai_budget.acquire(1)  # The initial messages.create attempt is prepaid.
+        service._provider_budget_state.initial_attempt_prepaid = True
+        dispatched = []
+
+        def handler(request):
+            dispatched.append(request)
+            return httpx.Response(
+                503, headers={"Retry-After": "0"}, request=request, json={"error": "temporary"}
+            )
+
+        http_client = httpx.Client(
+            transport=httpx.MockTransport(handler),
+            event_hooks={"request": [service._provider_http_request_budget_hook]},
+        )
+        client = OpenAICompatibleClient(
+            api_key="synthetic-key",
+            base_url="https://provider.invalid/v1",
+            protocol="openai_chat",
+            max_retries=2,
+            http_client=http_client,
+        )
+        try:
+            with self.assertRaises(DailyCallLimitExceeded):
+                client.create(
+                    model="synthetic-model", max_tokens=10, temperature=0,
+                    system="test", messages=[{"role": "user", "content": "fixture"}],
+                )
+            self.assertEqual(len(dispatched), 1,
+                             "the SDK retry must be rejected before a second HTTP dispatch")
+            self.assertEqual(service.daily_ai_budget.snapshot(1)["calls"], 1)
+        finally:
+            service._provider_budget_state.initial_attempt_prepaid = False
+            client.close()
+
+    def test_failed_client_lease_does_not_leave_a_prepaid_attempt_marker(self):
+        service.daily_ai_budget = DailyAiCallBudget()
+        service.Config.MAX_DAILY_AI_CALLS = 5
+        service._provider_budget_state.initial_attempt_prepaid = False
+
+        with patch.object(service, "_client_lease", side_effect=RuntimeError("synthetic lease failure")):
+            with self.assertRaisesRegex(RuntimeError, "synthetic lease failure"):
+                service._call_ai("lease failure must not poison next request")
+
+        self.assertFalse(service._provider_budget_state.initial_attempt_prepaid)
+        service._provider_http_request_budget_hook(None)
+        self.assertEqual(service.daily_ai_budget.snapshot(5)["calls"], 2)
+
+    def test_unlimited_daily_budget_does_not_touch_an_unavailable_log_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            budget = DailyAiCallBudget(db_path=Path(folder) / "missing" / "budget.sqlite3")
+            with patch.object(budget, "_ensure_database", side_effect=OSError("read-only log directory")):
+                result = budget.acquire(0)
+                self.assertEqual(result["calls"], 1)
+                self.assertEqual(budget.snapshot(0)["calls"], 1)
+
+    def test_half_open_probe_is_released_after_non_transient_incomplete_response(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=1, clock=lambda: now[0])
+        breaker.before_call()
+        breaker.record_failure()
+        now[0] = 2.0
+        service.provider_breaker = breaker
+        service.client = RecordingClient(error=IncompleteResponseError())
+
+        with self.assertRaises(IncompleteResponseError):
+            service._call_ai("half-open incomplete response fixture")
+
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        breaker.before_call()  # A new probe is allowed; the old one was cancelled.
+        breaker.cancel_probe()
+
+    def test_malformed_provider_response_does_not_trip_the_circuit_breaker(self):
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
+        service.provider_breaker = breaker
+        service.client = RecordingClient(
+            error=ProviderResponseError(message="invalid response", request=None)
+        )
+
+        with self.assertRaises(ProviderResponseError):
+            service._call_ai("invalid response fixture")
+
+        self.assertEqual(breaker.snapshot()["state"], "closed")
+        breaker.before_call()
+        breaker.record_success()
+
+    def test_http_408_counts_as_a_transient_circuit_breaker_failure(self):
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=30)
+        service.provider_breaker = breaker
+        service.client = RecordingClient(error=status_error(408))
+
+        with self.assertRaises(CircuitOpenError):
+            service._call_ai("HTTP 408 circuit fixture")
+
+        self.assertEqual(breaker.snapshot()["state"], "open")
+
+    def test_openapi_lists_resilience_error_codes_and_daily_budget_429(self):
+        document = service.build_openapi_document()
+        serialized = json.dumps(document, ensure_ascii=False)
+        for code in ("provider_circuit_open", "daily_ai_budget_exhausted", "provider_busy"):
+            self.assertIn(code, serialized)
+        self.assertIn("每日上游调用预算", serialized)
+
+    def test_inflight_key_changes_when_provider_protocol_changes(self):
+        original = service.Config.API_PROTOCOL
+        try:
+            service.Config.API_PROTOCOL = "openai_chat"
+            first = service._search_inflight_key("protocol fixture", "single", "")
+            service.Config.API_PROTOCOL = "openai_responses"
+            second = service._search_inflight_key("protocol fixture", "single", "")
+            self.assertNotEqual(first, second)
+        finally:
+            service.Config.API_PROTOCOL = original
+
+    def test_cache_is_rechecked_before_a_new_flight_is_charged(self):
+        with patch.object(
+            service.cache,
+            "get_with_age",
+            side_effect=[None, ("answer from a just-completed leader", 1.25)],
+        ) as cache_lookup, patch.object(service, "_call_ai") as provider_call:
+            response = self.http.post("/api/search", json={"title": "late cache fixture"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["cached"])
+        self.assertEqual(cache_lookup.call_count, 2)
+        provider_call.assert_not_called()
+
+    def test_follower_wait_budget_covers_the_full_configured_request_budget(self):
+        configured_budget = service.Config.API_TIMEOUT * (service.Config.API_MAX_RETRIES + 1) * 2
+        self.assertGreaterEqual(service._SEARCH_INFLIGHT_WAIT_SECONDS, configured_budget)
+
+    def test_runtime_packaging_allowlists_include_provider_resilience(self):
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+        portable = (root / "packaging" / "verify_portable.py").read_text(encoding="utf-8")
+        spec = (root / "packaging" / "windows.spec").read_text(encoding="utf-8")
+        self.assertIn("provider_resilience.py", dockerfile)
+        self.assertIn("'provider_resilience'", portable)
+        self.assertIn("'provider_resilience'", spec)
+
+
+    def test_anthropic_client_build_uses_sdk_httpx2_transport_with_request_budget_hook(self):
+        service.Config.API_PROTOCOL = "anthropic"
+        transport = Mock()
+        built_client = object()
+        with patch.object(service.anthropic, "DefaultHttpxClient", return_value=transport) as factory:
+            with patch.object(service.anthropic, "Anthropic", return_value=built_client) as constructor:
+                result = service.build_ai_client()
+
+        self.assertIs(result, built_client)
+        kwargs = factory.call_args.kwargs
+        self.assertIs(kwargs["trust_env"], False)
+        self.assertIn("request", kwargs["event_hooks"])
+        self.assertIs(kwargs["event_hooks"]["request"][0], service._provider_http_request_budget_hook)
+        self.assertIs(constructor.call_args.kwargs["http_client"], transport)
 
 
 class ConfigurationHelpersTests(unittest.TestCase):
@@ -1201,3 +1775,400 @@ class ProviderRetryPolicyTests(unittest.TestCase):
                 self.assertEqual(result.content[0].text, 'synthetic answer')
                 jitter.assert_called_once_with(0.25, 0.5)
                 sleep.assert_called_once_with(0.37)
+
+
+class ProviderResilienceTests(unittest.TestCase):
+    def test_resilience_limits_reject_bool_float_and_string_coercion(self):
+        for value in (True, False, 1.5, "2", None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    ProviderCircuitBreaker(failure_threshold=value)
+                with self.assertRaises(ValueError):
+                    DailyAiCallBudget().acquire(value)
+                with self.assertRaises(ValueError):
+                    DailyAiCallBudget().snapshot(value)
+
+        for value in (True, "1", float("nan"), float("inf"), 0, -1):
+            with self.subTest(recovery_seconds=value):
+                with self.assertRaises(ValueError):
+                    ProviderCircuitBreaker(recovery_seconds=value)
+
+    def test_circuit_breaker_allows_one_half_open_probe_and_recovers(self):
+        now = [100.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=2, recovery_seconds=10, clock=lambda: now[0])
+        breaker.before_call()
+        breaker.record_failure()
+        breaker.before_call()
+        breaker.record_failure()
+        self.assertEqual(breaker.snapshot()["state"], "open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+
+        now[0] = 110.0
+        breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+        breaker.record_success()
+        self.assertEqual(breaker.snapshot()["state"], "closed")
+        self.assertEqual(breaker.snapshot()["consecutive_failures"], 0)
+
+    def test_stale_failure_cannot_cancel_a_newer_half_open_probe(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=10, clock=lambda: now[0])
+
+        stale_call = breaker.before_call()
+        breaker.record_failure(stale_call)
+        self.assertEqual(breaker.snapshot()["state"], "open")
+
+        now[0] = 10.0
+        active_probe = breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+
+        # A late non-transient outcome from the pre-open generation must not
+        # release the newer generation's exclusive half-open permit.
+        breaker.cancel_probe(stale_call)
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+
+        breaker.cancel_probe(active_probe)
+        replacement_probe = breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        breaker.cancel_probe(replacement_probe)
+
+    def test_late_inflight_success_cannot_close_newer_open_or_half_open_circuit(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=10, clock=lambda: now[0])
+
+        stale_call = breaker.before_call()
+        failing_call = breaker.before_call()
+        breaker.record_failure(failing_call)
+        self.assertEqual(breaker.snapshot()["state"], "open")
+
+        # A request admitted before the circuit opened returns afterwards.
+        breaker.record_success(stale_call)
+        self.assertEqual(
+            breaker.snapshot()["state"], "open",
+            "a stale in-flight success must not re-open traffic before recovery",
+        )
+
+        now[0] = 10.0
+        probe = breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        # The same stale response must not steal the active half-open probe.
+        breaker.record_success(stale_call)
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+
+        breaker.record_success(probe)
+        self.assertEqual(breaker.snapshot()["state"], "closed")
+        self.assertEqual(breaker.snapshot()["consecutive_failures"], 0)
+
+    def test_half_open_probe_failure_reopens_the_circuit(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=5, clock=lambda: now[0])
+        breaker.before_call()
+        breaker.record_failure()
+        now[0] = 5.0
+        breaker.before_call()
+        breaker.record_failure()
+        self.assertEqual(breaker.snapshot()["state"], "open")
+        self.assertEqual(breaker.snapshot()["retry_after_seconds"], 5)
+
+    def test_daily_ai_budget_counts_retries_and_resets_at_utc_midnight(self):
+        now = [datetime_timestamp := 1_735_689_599.0]
+        budget = DailyAiCallBudget(clock=lambda: now[0])
+        self.assertEqual(budget.acquire(2)["calls"], 1)
+        self.assertEqual(budget.acquire(2)["calls"], 2)
+        with self.assertRaises(DailyCallLimitExceeded) as raised:
+            budget.acquire(2)
+        self.assertEqual(raised.exception.used, 2)
+        self.assertEqual(raised.exception.limit, 2)
+        self.assertLessEqual(raised.exception.retry_after_seconds, 2)
+        now[0] = datetime_timestamp + 2
+        self.assertEqual(budget.acquire(2)["calls"], 1)
+
+    def test_persistent_daily_budget_survives_new_instances(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "daily-budget.sqlite3"
+            now = lambda: 1_735_689_600.0
+            first = DailyAiCallBudget(clock=now, db_path=path)
+            second = DailyAiCallBudget(clock=now, db_path=path)
+
+            self.assertEqual(first.acquire(2)["calls"], 1)
+            self.assertEqual(second.snapshot(2)["calls"], 1)
+            self.assertEqual(second.acquire(2)["calls"], 2)
+            with self.assertRaises(DailyCallLimitExceeded) as raised:
+                DailyAiCallBudget(clock=now, db_path=path).acquire(2)
+            self.assertEqual(raised.exception.used, 2)
+
+    def test_persistent_daily_budget_enforces_limit_across_instances_concurrently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "daily-budget.sqlite3"
+            now = lambda: 1_735_689_600.0
+            budgets = [DailyAiCallBudget(clock=now, db_path=path) for _ in range(8)]
+            # Initialize the shared schema before starting concurrent acquisitions.
+            for budget in budgets:
+                budget.snapshot(7)
+
+            outcomes = []
+            outcomes_lock = threading.Lock()
+
+            def acquire(index):
+                try:
+                    budgets[index % len(budgets)].acquire(7)
+                    result = True
+                except DailyCallLimitExceeded:
+                    result = False
+                with outcomes_lock:
+                    outcomes.append(result)
+
+            workers = [threading.Thread(target=acquire, args=(i,)) for i in range(24)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+
+            self.assertEqual(sum(outcomes), 7)
+            self.assertEqual(budgets[0].snapshot(7)["calls"], 7)
+
+    def test_unlimited_daily_budget_tracks_without_rejecting(self):
+        budget = DailyAiCallBudget(clock=lambda: 1_735_689_600.0)
+        for _ in range(5):
+            budget.acquire(0)
+        self.assertEqual(budget.snapshot(0)["calls"], 5)
+
+
+
+
+
+def _child_join_shared_request_flight(db_path, request_key, result_queue):
+    coordinator = PersistentRequestCoordinator(db_path)
+    claim = coordinator.claim(request_key, lease_seconds=30)
+    result_queue.put(claim["owner"])
+    if not claim["owner"]:
+        result_queue.put(coordinator.wait(claim["token"], timeout=10))
+
+
+class PersistentRequestCoordinatorTests(unittest.TestCase):
+    def test_identical_requests_coalesce_across_spawned_processes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = str(Path(folder) / "request-coordination.sqlite3")
+            leader = PersistentRequestCoordinator(db_path)
+            leader_claim = leader.claim("same-provider-prompt-hash", lease_seconds=30)
+            self.assertTrue(leader_claim["owner"])
+
+            context = multiprocessing.get_context("spawn")
+            result_queue = context.Queue()
+            process = context.Process(
+                target=_child_join_shared_request_flight,
+                args=(db_path, "same-provider-prompt-hash", result_queue),
+            )
+            try:
+                process.start()
+                self.assertFalse(
+                    result_queue.get(timeout=10),
+                    "the second process must join the active shared flight, not become a second leader",
+                )
+                leader.complete(leader_claim["token"], "synthetic validated answer")
+                self.assertEqual(
+                    result_queue.get(timeout=10),
+                    "synthetic validated answer",
+                )
+                process.join(10)
+                self.assertEqual(process.exitcode, 0)
+                # Completed flights are not retained as a hidden answer cache.
+                next_claim = leader.claim("same-provider-prompt-hash", lease_seconds=30)
+                self.assertTrue(next_claim["owner"])
+                leader.fail(next_claim["token"])
+            finally:
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                result_queue.close()
+
+    def test_failed_leader_wakes_cross_process_waiter_with_no_answer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            coordinator = PersistentRequestCoordinator(Path(folder) / "requests.sqlite3")
+            owner = coordinator.claim("failed-flight", lease_seconds=30)
+            follower = coordinator.claim("failed-flight", lease_seconds=30)
+            self.assertTrue(owner["owner"])
+            self.assertFalse(follower["owner"])
+            coordinator.fail(owner["token"])
+            self.assertIsNone(coordinator.wait(follower["token"], timeout=0.5))
+
+            replacement = coordinator.claim("failed-flight", lease_seconds=30)
+            self.assertTrue(replacement["owner"])
+            coordinator.fail(replacement["token"])
+
+    def test_existing_follower_exits_when_leader_lease_expires_without_a_new_claim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = [1_735_689_600.0]
+            poll_started = threading.Event()
+
+            def clock():
+                poll_started.set()
+                return now[0]
+
+            coordinator = PersistentRequestCoordinator(
+                Path(folder) / "requests.sqlite3",
+                clock=clock,
+                poll_interval=0.01,
+            )
+            owner = coordinator.claim("crashed-leader-flight", lease_seconds=5)
+            follower = coordinator.claim("crashed-leader-flight", lease_seconds=5)
+            self.assertTrue(owner["owner"])
+            self.assertFalse(follower["owner"])
+
+            poll_started.clear()
+            with __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=1) as pool:
+                waiting = pool.submit(coordinator.wait, follower["token"], timeout=2.0)
+                self.assertTrue(poll_started.wait(1), "follower never began polling the shared lease")
+                # Simulate the leader process dying: no complete/fail/teardown call
+                # occurs, and critically no new request calls claim().
+                now[0] += 6
+                self.assertIsNone(
+                    waiting.result(timeout=1),
+                    "the existing follower should observe lease expiry and stop waiting promptly",
+                )
+
+            replacement = coordinator.claim("crashed-leader-flight", lease_seconds=30)
+            self.assertTrue(replacement["owner"])
+            coordinator.fail(replacement["token"])
+
+    def test_expired_worker_lease_allows_a_new_leader(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = [1_735_689_600.0]
+            coordinator = PersistentRequestCoordinator(
+                Path(folder) / "requests.sqlite3",
+                clock=lambda: now[0],
+            )
+            first = coordinator.claim("abandoned-flight", lease_seconds=5)
+            self.assertTrue(first["owner"])
+            follower = coordinator.claim("abandoned-flight", lease_seconds=5)
+            self.assertFalse(follower["owner"])
+
+            now[0] += 6
+            replacement = coordinator.claim("abandoned-flight", lease_seconds=5)
+            self.assertTrue(replacement["owner"])
+            self.assertIsNone(coordinator.wait(follower["token"], timeout=0.1))
+            coordinator.fail(replacement["token"])
+
+
+
+def _child_try_shared_provider_slot(db_path, result_queue):
+    coordinator = PersistentRequestCoordinator(db_path)
+    token = coordinator.acquire_provider_slot(limit=1, lease_seconds=30)
+    result_queue.put(token is not None)
+    if token is not None:
+        coordinator.release_provider_slot(token)
+
+
+class PersistentProviderSlotTests(unittest.TestCase):
+    def test_provider_concurrency_limit_is_shared_across_spawned_processes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = str(Path(folder) / "request-coordination.sqlite3")
+            coordinator = PersistentRequestCoordinator(db_path)
+            leader_token = coordinator.acquire_provider_slot(limit=1, lease_seconds=30)
+            self.assertIsNotNone(leader_token)
+
+            context = multiprocessing.get_context("spawn")
+            result_queue = context.Queue()
+
+            def run_child():
+                process = context.Process(
+                    target=_child_try_shared_provider_slot,
+                    args=(db_path, result_queue),
+                )
+                process.start()
+                process.join(10)
+                self.assertEqual(process.exitcode, 0)
+                return result_queue.get(timeout=2)
+
+            try:
+                self.assertFalse(
+                    run_child(),
+                    "a second worker must not exceed the deployment-wide Provider slot limit",
+                )
+                coordinator.release_provider_slot(leader_token)
+                self.assertTrue(
+                    run_child(),
+                    "a waiting worker must be able to acquire a slot after release",
+                )
+            finally:
+                coordinator.release_provider_slot(leader_token)
+                result_queue.close()
+
+    def test_provider_slot_lease_expires_after_worker_crash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = [1_735_689_600.0]
+            coordinator = PersistentRequestCoordinator(
+                Path(folder) / "request-coordination.sqlite3",
+                clock=lambda: now[0],
+            )
+            first = coordinator.acquire_provider_slot(limit=1, lease_seconds=5)
+            self.assertIsNotNone(first)
+            self.assertIsNone(coordinator.acquire_provider_slot(limit=1, lease_seconds=5))
+
+            now[0] += 6
+            recovered = coordinator.acquire_provider_slot(limit=1, lease_seconds=5)
+            self.assertIsNotNone(recovered)
+            coordinator.release_provider_slot(recovered)
+
+
+
+class PersistentRequestCompletionHandoffTests(unittest.TestCase):
+    def test_late_cross_worker_cache_miss_joins_brief_completed_flight(self):
+        with tempfile.TemporaryDirectory() as folder:
+            coordinator = PersistentRequestCoordinator(Path(folder) / "coordination.sqlite3")
+            leader = coordinator.claim("late-cache-race-key", lease_seconds=30)
+            self.assertTrue(leader["owner"])
+            coordinator.complete(leader["token"], "just-completed answer")
+
+            late_request = coordinator.claim("late-cache-race-key", lease_seconds=30)
+            self.assertFalse(
+                late_request["owner"],
+                "a request arriving just after completion should consume the short handoff result",
+            )
+            self.assertEqual(
+                coordinator.wait(late_request["token"], timeout=1),
+                "just-completed answer",
+            )
+
+            next_request = coordinator.claim("late-cache-race-key", lease_seconds=30)
+            self.assertTrue(
+                next_request["owner"],
+                "the completed result must not become a persistent hidden answer cache",
+            )
+            coordinator.fail(next_request["token"])
+
+    def test_existing_coordination_database_adds_completed_at_column_safely(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / "coordination.sqlite3"
+            connection = sqlite3.connect(db_path)
+            connection.execute(
+                """
+                CREATE TABLE request_flights (
+                    token TEXT PRIMARY KEY,
+                    request_key TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    answer TEXT,
+                    waiter_count INTEGER NOT NULL DEFAULT 0,
+                    lease_until REAL NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            connection.commit()
+            connection.close()
+
+            coordinator = PersistentRequestCoordinator(db_path)
+            owner = coordinator.claim("schema-upgrade", lease_seconds=30)
+            self.assertTrue(owner["owner"])
+            connection = sqlite3.connect(db_path)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(request_flights)")}
+            connection.close()
+            self.assertIn("completed_at", columns)
+            coordinator.fail(owner["token"])

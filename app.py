@@ -19,6 +19,7 @@ import re
 import ssl
 import uuid
 import anthropic
+import httpx
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ from pathlib import Path
 import threading
 from contextlib import contextmanager
 import sys
+import os
 from html import escape
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -59,6 +61,13 @@ from provider_clients import (
     portable_anthropic_headers,
     require_final_state,
 )
+from provider_resilience import (
+    CircuitOpenError,
+    DailyAiCallBudget,
+    DailyCallLimitExceeded,
+    ProviderCircuitBreaker,
+    PersistentRequestCoordinator,
+)
 
 level = getattr(logging, Config.LOG_LEVEL, logging.INFO)
 logger = setup_logger('ai_answer_service', log_dir=Config.LOG_DIR, level=level)
@@ -86,12 +95,58 @@ app = Flask(__name__)
 # No CORS wildcard: OCS uses GM_xmlhttpRequest (CORS-exempt); the bundled UI is same-origin.
 app.config['MAX_CONTENT_LENGTH'] = Config.MAX_REQUEST_BYTES
 
+
+def _search_inflight_key(question: str, question_type: str, options: str) -> str:
+    # Share only requests that target the same provider/model/prompt version and
+    # exactly the same normalized question data.
+    payload = json.dumps(
+        [Config.ANTHROPIC_BASE_URL, Config.ANTHROPIC_MODEL, Config.API_PROTOCOL, PROMPT_VERSION,
+         question, question_type, options],
+        ensure_ascii=False,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+@app.teardown_request
+def _release_search_inflight(_error=None):
+    token = getattr(g, '_search_inflight_token', None)
+    if token is not None:
+        key, state = token
+        with _search_inflight_lock:
+            if _search_inflight.get(key) is state:
+                del _search_inflight[key]
+            release_slot = bool(state.pop('slot_acquired', False))
+            # Followers wake only after the leader's final response path has completed.
+            state['event'].set()
+        if release_slot:
+            _provider_slots.release()
+
+    shared_token = getattr(g, '_shared_request_flight_token', None)
+    if shared_token is not None:
+        try:
+            shared_request_coordinator.fail(shared_token)
+        except Exception as exc:
+            logger.error("Failed to release shared request flight: %s", type(exc).__name__)
+
+    shared_slot_token = getattr(g, '_shared_provider_slot_token', None)
+    if shared_slot_token is not None:
+        try:
+            shared_request_coordinator.release_provider_slot(shared_slot_token)
+        except Exception as exc:
+            logger.error("Failed to release shared Provider slot: %s", type(exc).__name__)
+
 _BROWSER_SESSION_SECONDS = 3600
 _browser_session_secret = secrets.token_bytes(32)
 _browser_session_serializer = URLSafeTimedSerializer(_browser_session_secret, salt='edubrain-browser-v1')
 
 _runtime_lock = threading.RLock()
 _records_lock = threading.Lock()
+_search_inflight_lock = threading.Lock()
+_search_inflight = {}
+# Fast per-process backpressure; the SQLite lease below also enforces the deployment-wide cap.
+_provider_slots = threading.BoundedSemaphore(Config.MAX_CONCURRENT_PROVIDER_CALLS)
+_SEARCH_INFLIGHT_WAIT_SECONDS = max(120.0, Config.API_TIMEOUT * (Config.API_MAX_RETRIES + 1) * 2 + 30.0)
 cache = None
 client = None
 _runtime_init_error = None
@@ -103,6 +158,35 @@ qa_records = deque(maxlen=MAX_RECORDS)
 start_time = time.time()
 metrics = ServiceMetrics()
 rate_limiter = RateLimiter()
+provider_breaker = ProviderCircuitBreaker(
+    Config.PROVIDER_CIRCUIT_FAILURE_THRESHOLD,
+    Config.PROVIDER_CIRCUIT_RECOVERY_SECONDS,
+)
+daily_ai_budget = DailyAiCallBudget(db_path=Path(Config.LOG_DIR) / "daily-ai-budget.sqlite3")
+_provider_budget_state = threading.local()
+
+
+def _provider_http_request_budget_hook(_request):
+    """Count each physical HTTP attempt, including retries performed inside SDK clients."""
+    if getattr(_provider_budget_state, "initial_attempt_prepaid", False):
+        _provider_budget_state.initial_attempt_prepaid = False
+        return
+    daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
+    metrics.incr("ai_calls")
+
+
+def _new_provider_http_client():
+    import certifi
+    return httpx.Client(
+        timeout=Config.API_TIMEOUT,
+        verify=certifi.where(),
+        trust_env=False,
+        event_hooks={"request": [_provider_http_request_budget_hook]},
+    )
+# The coordination database must live on storage shared by all worker processes.
+shared_request_coordinator = PersistentRequestCoordinator(
+    db_path=Path(Config.LOG_DIR) / "request-coordination.sqlite3"
+)
 
 # 提示词版本：写入响应与日志，便于对比不同版本的答题效果。
 PROMPT_VERSION = "2026.09.26"
@@ -245,6 +329,25 @@ def _retire_client(active_client):
         _close_ai_client(active_client)
 
 
+def _safe_runtime_error_detail(exc: BaseException, limit: int = 240) -> str:
+    """Short constructor diagnostics without leaking configured credentials."""
+    detail = str(exc).replace("\r", " ").replace("\n", " ")
+    for secret in (Config.ANTHROPIC_API_KEY, os.getenv("ACCESS_TOKEN", "")):
+        if isinstance(secret, str) and secret:
+            detail = detail.replace(secret, "<redacted>")
+    detail = re.sub(
+        r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[^,;]+",
+        r"\1<redacted>",
+        detail,
+    )
+    detail = re.sub(
+        r"(?i)(api[_-]?key|access[_-]?token|password)\s*[:=]\s*[^\s,;]+",
+        r"\1=<redacted>",
+        detail,
+    )
+    return detail[:max(0, int(limit))]
+
+
 def _runtime_initialize():
     """Publish a complete runtime, then retire the previous client."""
     global _runtime_init_error, client, cache, _cache_epoch
@@ -260,7 +363,11 @@ def _runtime_initialize():
                 _close_ai_client(candidate_client)
             if client is None:
                 _runtime_init_error = type(exc).__name__
-            logger.error("运行时重建失败: %s", type(exc).__name__)
+            logger.error(
+                "运行时重建失败: %s (%s)",
+                type(exc).__name__,
+                _safe_runtime_error_detail(exc),
+            )
             raise
         previous_client = client
         client, cache = candidate_client, candidate_cache
@@ -344,7 +451,11 @@ def _initialize_runtime_if_needed() -> bool:
             _runtime_initialize()
             return client is not None
         except Exception as exc:
-            logger.error("AI 运行时当前不可用: %s", type(exc).__name__)
+            logger.error(
+                "AI 运行时当前不可用: %s (%s)",
+                type(exc).__name__,
+                _safe_runtime_error_detail(exc),
+            )
             return False
 
 
@@ -646,16 +757,29 @@ def build_ai_client():
         raise ValueError('未配置 AI API 密钥')
     if Config.API_PROTOCOL != 'anthropic':
         from provider_clients import OpenAICompatibleClient
-        return OpenAICompatibleClient(
-            api_key=Config.ANTHROPIC_API_KEY, base_url=Config.ANTHROPIC_BASE_URL,
-            protocol=Config.API_PROTOCOL, timeout=Config.API_TIMEOUT,
-            max_retries=Config.API_MAX_RETRIES, reasoning_effort=Config.REASONING_EFFORT,
-        )
-    extra = {}
+        http_client = _new_provider_http_client()
+        try:
+            return OpenAICompatibleClient(
+                api_key=Config.ANTHROPIC_API_KEY, base_url=Config.ANTHROPIC_BASE_URL,
+                protocol=Config.API_PROTOCOL, timeout=Config.API_TIMEOUT,
+                max_retries=Config.API_MAX_RETRIES, reasoning_effort=Config.REASONING_EFFORT,
+                http_client=http_client,
+            )
+        except Exception:
+            http_client.close()
+            raise
+
+    # Anthropic 1.4 uses its httpx2 transport internally; passing a standard
+    # httpx.Client is explicitly rejected by the SDK. Keep the request hook but
+    # construct the transport through the SDK-supported client factory.
+    import certifi
+    http_client = anthropic.DefaultHttpxClient(
+        verify=ssl.create_default_context(cafile=certifi.where()),
+        trust_env=False,
+        event_hooks={"request": [_provider_http_request_budget_hook]},
+    )
+    extra = {'http_client': http_client}
     if Config.IS_PORTABLE:
-        import certifi
-        extra['http_client'] = anthropic.DefaultHttpxClient(
-            verify=ssl.create_default_context(cafile=certifi.where()), trust_env=False)
         # Explicit auth and public header omissions are per-client settings;
         # the host environment is never temporarily rewritten.
         extra['auth_token'] = ''
@@ -669,7 +793,7 @@ def build_ai_client():
             **extra,
         )
     except Exception:
-        _close_ai_client(extra.get('http_client'))
+        _close_ai_client(http_client)
         raise
 
 
@@ -760,6 +884,7 @@ def _call_ai(prompt: str, max_tokens=None):
         token_limit = _token_limit_for(question_type) if max_tokens is None else max_tokens
         base_temperature = Config.TEMPERATURE
     for attempt in range(2):
+        permit = None
         try:
             if attempt:
                 simple = getattr(prompt, 'simple', None)
@@ -768,6 +893,8 @@ def _call_ai(prompt: str, max_tokens=None):
             else:
                 current_prompt = prompt
             current_temperature = _temperature_for(question_type, attempt, base_temperature)
+            permit = provider_breaker.before_call()
+            daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
             metrics.incr('ai_calls')
             with _client_lease() as (active_client, active_model):
                 create_message = active_client.messages.create
@@ -780,26 +907,57 @@ def _call_ai(prompt: str, max_tokens=None):
                 # SDKs that removed temperature must not receive it.
                 if 'temperature' in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
                     message_arguments['temperature'] = current_temperature
+                _provider_budget_state.initial_attempt_prepaid = True
                 try:
                     response = create_message(**message_arguments)
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                     # anthropic SDK 对 200 但正文为空、被截断或不是 JSON 的响应直接抛解码错误：按“无法解析”报 502，不重试
                     raise ProviderResponseError(message='Provider returned an invalid response', request=None) from exc
+                finally:
+                    # The first physical HTTP request was prepaid above. Any SDK-level
+                    # retry sees this flag cleared and must acquire its own budget unit.
+                    _provider_budget_state.initial_attempt_prepaid = False
+                # A valid HTTP/API response proves the provider is reachable even
+                # when its answer is empty and needs the existing simplified retry.
+                provider_breaker.record_success(permit)
                 text = _extract_text_from_response(response)
                 if text:
                     return text
                 metrics.record_ai_failure('empty')
+        except CircuitOpenError:
+            metrics.record_ai_failure('provider_circuit_open')
+            raise
+        except DailyCallLimitExceeded:
+            metrics.record_ai_failure('daily_ai_budget_exhausted')
+            provider_breaker.cancel_probe(permit)
+            raise
         except IncompleteResponseError:
             metrics.record_ai_failure('incomplete')
+            provider_breaker.cancel_probe(permit)
             raise
         except (anthropic.APIStatusError, anthropic.APITimeoutError, anthropic.APIConnectionError,
                 anthropic.APIResponseValidationError) as exc:
+            status = _safe_http_status(exc)
+            transient = (
+                (isinstance(exc, (anthropic.APITimeoutError, anthropic.APIConnectionError))
+                 and not isinstance(exc, ProviderResponseError))
+                or status in (408, 429)
+                or (status is not None and status >= 500)
+            )
+            if transient:
+                provider_breaker.record_failure(permit)
+            else:
+                provider_breaker.cancel_probe(permit)
             category = _classify_api_error(exc)
             metrics.record_ai_failure(category)
             logger.warning("API call failed (attempt=%s, type=%s, status=%s, category=%s)",
                            attempt + 1, type(exc).__name__, _safe_http_status(exc), category)
             if attempt == 1 or category in _FAIL_FAST_CATEGORIES:
                 raise
+        except Exception:
+            # Any unexpected non-transient exit must release a reserved half-open probe.
+            provider_breaker.cancel_probe(permit)
+            raise
         if attempt == 0:
             logger.warning("第 1 次调用无有效文本，1 秒后重试...")
             time.sleep(1)
@@ -881,12 +1039,18 @@ def _search(t_start):
         options = _first_non_empty_value(source, *_OPTIONS_FIELD_ALIASES)
         g.question_field = question_field
 
-        if isinstance(question, (dict, list, tuple, bool)):
+        # GET/form values are already strings. For JSON, reject implicit
+        # scalar coercion (for example 123 -> "123") so malformed clients fail
+        # at the API boundary instead of becoming valid-looking prompts.
+        if question is not None and not isinstance(question, str):
             return _error_response('问题内容必须是文本', 400, 'invalid_question')
-        question = "" if question is None else str(question).strip()
+        question = "" if question is None else question.strip()
         if not question:
             logger.warning("未提供问题内容")
             return _error_response('未提供问题内容', 400, 'missing_question')
+
+        if options is not None and not isinstance(options, (str, list, tuple, dict)):
+            return _error_response('选项内容格式不正确', 400, 'invalid_options')
 
         question_type = normalize_question_type(question_type)
         if question_type and question_type not in KNOWN_QUESTION_TYPES:
@@ -922,6 +1086,109 @@ def _search(t_start):
                 logger.info("从缓存获取答案 (耗时: %.2f秒)", time.time() - t_start)
                 return jsonify(_answer_payload(question, answer, question_type, active_model, cached=True, age=age))
 
+        flight_key = _search_inflight_key(question, question_type, options)
+        # Recheck under the same lock used to claim the local flight. This
+        # closes the cache-write / teardown / new-leader race.
+        late_cached = None
+        with _search_inflight_lock:
+            flight = _search_inflight.get(flight_key)
+            if flight is None and request_cache is not None:
+                late_cached = request_cache.get_with_age(question, question_type, options)
+            if flight is None and late_cached is None:
+                # Do not let distinct cache-miss questions create an unbounded
+                # number of billable Provider calls. Identical requests still join
+                # their existing flight without consuming another slot.
+                if not _provider_slots.acquire(blocking=False):
+                    metrics.incr('provider_concurrency_rejected')
+                    response = app.make_response(_error_response(
+                        'AI 请求队列已满，请稍后重试', 503, 'provider_busy'))
+                    response.headers['Retry-After'] = '1'
+                    return response
+                flight = {
+                    'event': threading.Event(), 'answer': None, 'waiters': 0,
+                    'slot_acquired': True,
+                }
+                _search_inflight[flight_key] = flight
+                g._search_inflight_token = (flight_key, flight)
+                is_flight_leader = True
+            elif late_cached is not None:
+                is_flight_leader = False
+            else:
+                flight['waiters'] += 1
+                is_flight_leader = False
+
+        if late_cached is not None:
+            answer, age = late_cached
+            return jsonify(_answer_payload(
+                question, answer, question_type, active_model, cached=True, age=age
+            ))
+
+        if is_flight_leader:
+            # The in-memory flight handles same-process callers; this SQLite
+            # lease extends coalescing to other Gunicorn workers on shared storage.
+            shared_claim = shared_request_coordinator.claim(
+                flight_key,
+                lease_seconds=max(
+                    300.0,
+                    Config.API_TIMEOUT * (Config.API_MAX_RETRIES + 1) * 2 + 60.0,
+                ),
+            )
+            if not shared_claim["owner"]:
+                # This worker is a follower, not a Provider caller: give its local
+                # concurrency slot back before waiting for the remote leader.
+                with _search_inflight_lock:
+                    release_slot = bool(flight.pop('slot_acquired', False))
+                if release_slot:
+                    _provider_slots.release()
+                answer = shared_request_coordinator.wait(
+                    shared_claim["token"], _SEARCH_INFLIGHT_WAIT_SECONDS
+                )
+                if answer is None:
+                    return _error_response(
+                        '相同题目的上游请求未成功或等待超时，请稍后重试',
+                        503,
+                        'upstream_error',
+                    )
+                flight['answer'] = answer
+                payload = _answer_payload(
+                    question, answer, question_type, active_model, cached=False
+                )
+                payload['coalesced'] = True
+                return jsonify(payload)
+            g._shared_request_flight_token = shared_claim["token"]
+            shared_slot_token = shared_request_coordinator.acquire_provider_slot(
+                Config.MAX_CONCURRENT_PROVIDER_CALLS,
+                lease_seconds=max(
+                    300.0,
+                    Config.API_TIMEOUT * (Config.API_MAX_RETRIES + 1) * 2 + 120.0,
+                ),
+            )
+            if shared_slot_token is None:
+                metrics.incr('provider_concurrency_rejected')
+                response = app.make_response(_error_response(
+                    'AI 请求队列已满，请稍后重试', 503, 'provider_busy'))
+                response.headers['Retry-After'] = '1'
+                return response
+            g._shared_provider_slot_token = shared_slot_token
+
+        if not is_flight_leader:
+            # Requests in this worker join the local leader, including a worker
+            # that is itself waiting on the shared cross-process flight.
+            if not flight['event'].wait(_SEARCH_INFLIGHT_WAIT_SECONDS):
+                response = app.make_response(_error_response(
+                    '相同题目仍在处理中，请稍后重试', 504, 'upstream_timeout'))
+                response.headers['Retry-After'] = '1'
+                return response
+            answer = flight.get('answer')
+            if answer is None:
+                return _error_response('相同题目的上游请求未成功，请稍后重试', 503, 'upstream_error')
+            payload = _answer_payload(question, answer, question_type, active_model, cached=False)
+            payload['coalesced'] = True
+            return jsonify(payload)
+
+        # Flask's teardown hook releases this exact local flight and provider
+        # slot on every return/exception path, including errors and client aborts.
+
         allowed, retry_after = rate_limiter.acquire(_client_key(request), Config.RATE_LIMIT_PER_MINUTE)
         if not allowed:
             response = jsonify({
@@ -954,6 +1221,13 @@ def _search(t_start):
             metrics.incr('uncertain_answers')
             return _error_response('AI 无法确定该题答案，建议换用其他题库或人工作答', 200, 'uncertain_answer')
 
+        # Publish only a complete, validated answer to waiters. If later cache
+        # persistence fails, callers still receive the same answer this request
+        # is already returning; errors before this point wake waiters without it.
+        flight['answer'] = processed_answer
+        shared_token = getattr(g, '_shared_request_flight_token', None)
+        if shared_token is not None:
+            shared_request_coordinator.complete(shared_token, processed_answer)
         pending_write = None
         with _runtime_lock:
             if request_cache is cache and request_cache is not None and request_cache_epoch == _cache_epoch:
@@ -977,6 +1251,26 @@ def _search(t_start):
         logger.info("完成 (耗时: %.2f秒, 答案长度: %s)", elapsed, len(processed_answer))
 
         return jsonify(_answer_payload(question, processed_answer, question_type, active_model, cached=False))
+
+    except CircuitOpenError as exc:
+        logger.warning("Provider circuit is open; retry after %ss", exc.retry_after_seconds)
+        response = app.make_response(_error_response(
+            'AI 上游暂时不稳定，熔断器已暂停请求，请稍后重试',
+            503,
+            'provider_circuit_open',
+        ))
+        response.headers['Retry-After'] = str(exc.retry_after_seconds)
+        return response
+
+    except DailyCallLimitExceeded as exc:
+        logger.info("Daily AI request budget reached (%s/%s)", exc.used, exc.limit)
+        response = app.make_response(_error_response(
+            '已达到当天 AI 调用预算上限；预算按 UTC 零点重置',
+            429,
+            'daily_ai_budget_exhausted',
+        ))
+        response.headers['Retry-After'] = str(exc.retry_after_seconds)
+        return response
 
     except IncompleteResponseError:
         logger.warning("Provider response was incomplete")
@@ -1181,6 +1475,8 @@ def get_stats():
         'qa_records_count': len(runtime_info['records']),
         'access_protection': access_protection_mode(),
         'rate_limit_per_minute': Config.RATE_LIMIT_PER_MINUTE,
+        'provider_circuit': provider_breaker.snapshot(),
+        'ai_daily_budget': daily_ai_budget.snapshot(Config.MAX_DAILY_AI_CALLS),
         'prompt_version': PROMPT_VERSION,
         'metrics': metrics.snapshot(),
     }
@@ -1242,10 +1538,10 @@ def build_openapi_document():
     """OpenAPI 3.0 契约；tests/test_hardening.py 逐一核对路由/方法与错误码枚举，避免文档漂移。"""
     error_codes = [
         'invalid_token', 'cross_site', 'bad_request', 'invalid_json', 'invalid_question', 'missing_question',
-        'question_too_long', 'options_too_large', 'payload_too_large', 'rate_limited', 'runtime_unavailable',
+        'question_too_long', 'options_too_large', 'invalid_options', 'payload_too_large', 'rate_limited', 'runtime_unavailable',
         'no_answer', 'uncertain_answer', 'incomplete_response', 'upstream_auth', 'upstream_rate_limited',
         'upstream_error', 'upstream_timeout', 'upstream_unreachable', 'upstream_invalid_response', 'internal_error',
-        'reload_failed', 'cache_disabled',
+        'reload_failed', 'cache_disabled', 'provider_circuit_open', 'daily_ai_budget_exhausted', 'provider_busy',
     ]
     alias_note = '同义字段按列出的顺序取第一个非空值；响应头 X-Question-Field 回显实际采用的题目字段名。'
     search_parameters = [
@@ -1265,7 +1561,7 @@ def build_openapi_document():
         '400': json_response('Error', '参数错误'),
         '403': json_response('Error', '令牌无效；未设置令牌时来自非本机地址、Host 不是本机名、经代理转发或被其它网站嵌入触发'),
         '413': json_response('Error', '请求体过大'),
-        '429': json_response('Error', '触发每分钟调用上限，响应头 Retry-After 给出等待秒数'),
+        '429': json_response('Error', '触发每分钟调用上限或 UTC 每日上游调用预算，响应头 Retry-After 给出等待秒数'),
         '500': json_response('Error', '服务内部错误'),
         '502': json_response('Error', '无法连接 AI 服务，或上游返回了无法解析的响应'),
         '503': json_response('Error', 'AI 运行时未就绪、上游错误/鉴权失败、回答未完成或无有效答案'),
