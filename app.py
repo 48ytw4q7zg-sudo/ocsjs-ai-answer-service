@@ -884,6 +884,7 @@ def _call_ai(prompt: str, max_tokens=None):
         token_limit = _token_limit_for(question_type) if max_tokens is None else max_tokens
         base_temperature = Config.TEMPERATURE
     for attempt in range(2):
+        permit = None
         try:
             if attempt:
                 simple = getattr(prompt, 'simple', None)
@@ -892,7 +893,7 @@ def _call_ai(prompt: str, max_tokens=None):
             else:
                 current_prompt = prompt
             current_temperature = _temperature_for(question_type, attempt, base_temperature)
-            provider_breaker.before_call()
+            permit = provider_breaker.before_call()
             daily_ai_budget.acquire(Config.MAX_DAILY_AI_CALLS)
             metrics.incr('ai_calls')
             with _client_lease() as (active_client, active_model):
@@ -918,7 +919,7 @@ def _call_ai(prompt: str, max_tokens=None):
                     _provider_budget_state.initial_attempt_prepaid = False
                 # A valid HTTP/API response proves the provider is reachable even
                 # when its answer is empty and needs the existing simplified retry.
-                provider_breaker.record_success()
+                provider_breaker.record_success(permit)
                 text = _extract_text_from_response(response)
                 if text:
                     return text
@@ -928,7 +929,7 @@ def _call_ai(prompt: str, max_tokens=None):
             raise
         except DailyCallLimitExceeded:
             metrics.record_ai_failure('daily_ai_budget_exhausted')
-            provider_breaker.cancel_probe()
+            provider_breaker.cancel_probe(permit)
             raise
         except IncompleteResponseError:
             metrics.record_ai_failure('incomplete')
@@ -944,7 +945,7 @@ def _call_ai(prompt: str, max_tokens=None):
                 or (status is not None and status >= 500)
             )
             if transient:
-                provider_breaker.record_failure()
+                provider_breaker.record_failure(permit)
             else:
                 provider_breaker.cancel_probe()
             category = _classify_api_error(exc)

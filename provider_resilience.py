@@ -18,7 +18,12 @@ class CircuitOpenError(RuntimeError):
 
 
 class ProviderCircuitBreaker:
-    """Closed -> open -> single-probe half-open state machine."""
+    """Closed -> open -> single-probe half-open state machine.
+
+    Each admitted call receives a generation-scoped permit. A late response from
+    an older generation cannot close or re-open a circuit after a newer state
+    transition has already taken place.
+    """
 
     def __init__(self, failure_threshold: int = 5, recovery_seconds: float = 30.0, clock=time.monotonic):
         if isinstance(failure_threshold, bool) or not isinstance(failure_threshold, int) or failure_threshold < 1:
@@ -32,16 +37,28 @@ class ProviderCircuitBreaker:
         self.recovery_seconds = float(recovery_seconds)
         self._clock = clock
         self._lock = threading.Lock()
+        self._generation = 0
+        self._half_open_token = None
         self.reset()
 
     def reset(self) -> None:
         with self._lock:
+            self._generation += 1
             self._state = "closed"
             self._failures = 0
             self._opened_until = 0.0
             self._probe_in_flight = False
+            self._half_open_token = None
 
-    def before_call(self) -> None:
+    def _open_locked(self, now: float) -> None:
+        self._state = "open"
+        self._opened_until = now + self.recovery_seconds
+        self._probe_in_flight = False
+        self._half_open_token = None
+        # Invalidate every closed-state request that is still in flight.
+        self._generation += 1
+
+    def before_call(self):
         now = self._clock()
         with self._lock:
             if self._state == "open":
@@ -49,31 +66,90 @@ class ProviderCircuitBreaker:
                     raise CircuitOpenError(math.ceil(self._opened_until - now))
                 self._state = "half_open"
                 self._probe_in_flight = False
+                self._half_open_token = None
+                self._generation += 1
             if self._state == "half_open":
                 if self._probe_in_flight:
                     raise CircuitOpenError(1)
+                token = uuid.uuid4().hex
                 self._probe_in_flight = True
+                self._half_open_token = token
+                return (self._generation, "half_open", token)
+            return (self._generation, "closed", uuid.uuid4().hex)
 
-    def record_success(self) -> None:
+    @staticmethod
+    def _unpack_permit(permit):
+        try:
+            generation, kind, token = permit
+        except (TypeError, ValueError):
+            raise ValueError("invalid provider circuit permit") from None
+        if (isinstance(generation, bool) or not isinstance(generation, int)
+                or kind not in ("closed", "half_open") or not isinstance(token, str) or not token):
+            raise ValueError("invalid provider circuit permit")
+        return generation, kind, token
+
+    def record_success(self, permit=None) -> None:
         with self._lock:
-            self._state = "closed"
-            self._failures = 0
-            self._opened_until = 0.0
-            self._probe_in_flight = False
+            # Retain the legacy no-permit interface for external callers. Runtime
+            # requests always pass the permit returned by before_call().
+            if permit is None:
+                self._state = "closed"
+                self._failures = 0
+                self._opened_until = 0.0
+                self._probe_in_flight = False
+                self._half_open_token = None
+                self._generation += 1
+                return
+            generation, kind, token = self._unpack_permit(permit)
+            if generation != self._generation:
+                return
+            if kind == "closed":
+                if self._state == "closed":
+                    self._failures = 0
+                return
+            if self._state == "half_open" and self._probe_in_flight and token == self._half_open_token:
+                self._state = "closed"
+                self._failures = 0
+                self._opened_until = 0.0
+                self._probe_in_flight = False
+                self._half_open_token = None
+                self._generation += 1
 
-    def record_failure(self) -> None:
+    def record_failure(self, permit=None) -> None:
         now = self._clock()
         with self._lock:
-            self._failures += 1
-            if self._state == "half_open" or self._failures >= self.failure_threshold:
-                self._state = "open"
-                self._opened_until = now + self.recovery_seconds
-                self._probe_in_flight = False
+            if permit is None:
+                self._failures += 1
+                if self._state == "half_open" or self._failures >= self.failure_threshold:
+                    self._open_locked(now)
+                return
+            generation, kind, token = self._unpack_permit(permit)
+            if generation != self._generation:
+                return
+            if kind == "closed":
+                if self._state != "closed":
+                    return
+                self._failures += 1
+                if self._failures >= self.failure_threshold:
+                    self._open_locked(now)
+                return
+            if self._state == "half_open" and self._probe_in_flight and token == self._half_open_token:
+                self._failures += 1
+                self._open_locked(now)
 
-    def cancel_probe(self) -> None:
+    def cancel_probe(self, permit=None) -> None:
         with self._lock:
-            if self._state == "half_open":
+            if permit is None:
+                if self._state == "half_open":
+                    self._probe_in_flight = False
+                    self._half_open_token = None
+                return
+            generation, kind, token = self._unpack_permit(permit)
+            if (generation == self._generation and kind == "half_open"
+                    and self._state == "half_open" and self._probe_in_flight
+                    and token == self._half_open_token):
                 self._probe_in_flight = False
+                self._half_open_token = None
 
     def snapshot(self) -> dict:
         with self._lock:

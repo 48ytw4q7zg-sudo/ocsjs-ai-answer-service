@@ -1813,6 +1813,35 @@ class ProviderResilienceTests(unittest.TestCase):
         self.assertEqual(breaker.snapshot()["state"], "closed")
         self.assertEqual(breaker.snapshot()["consecutive_failures"], 0)
 
+    def test_late_inflight_success_cannot_close_newer_open_or_half_open_circuit(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=10, clock=lambda: now[0])
+
+        stale_call = breaker.before_call()
+        failing_call = breaker.before_call()
+        breaker.record_failure(failing_call)
+        self.assertEqual(breaker.snapshot()["state"], "open")
+
+        # A request admitted before the circuit opened returns afterwards.
+        breaker.record_success(stale_call)
+        self.assertEqual(
+            breaker.snapshot()["state"], "open",
+            "a stale in-flight success must not re-open traffic before recovery",
+        )
+
+        now[0] = 10.0
+        probe = breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        # The same stale response must not steal the active half-open probe.
+        breaker.record_success(stale_call)
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+
+        breaker.record_success(probe)
+        self.assertEqual(breaker.snapshot()["state"], "closed")
+        self.assertEqual(breaker.snapshot()["consecutive_failures"], 0)
+
     def test_half_open_probe_failure_reopens_the_circuit(self):
         now = [0.0]
         breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=5, clock=lambda: now[0])
