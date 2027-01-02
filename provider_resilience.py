@@ -418,12 +418,26 @@ class PersistentRequestCoordinator:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
-                    "SELECT state, answer FROM request_flights WHERE token=?", (token,)
+                    "SELECT state, answer, lease_until FROM request_flights WHERE token=?", (token,)
                 ).fetchone()
                 if row is None:
                     connection.commit()
                     return None
-                state, answer = row
+                state, answer, lease_until = row
+                now = float(self._clock())
+                if state == "running" and float(lease_until) <= now:
+                    # A follower must recover even when no third request arrives
+                    # to call claim(). Otherwise a crashed leader strands all
+                    # existing followers until their much longer HTTP timeout.
+                    connection.execute(
+                        "UPDATE request_flights SET state='failed', answer=NULL "
+                        "WHERE token=? AND state='running' AND lease_until <= ?",
+                        (token, now),
+                    )
+                    connection.execute(
+                        "DELETE FROM active_request_flights WHERE token=?", (token,)
+                    )
+                    state, answer = "failed", None
                 if state != "running":
                     self._consume_waiter(connection, token)
                     connection.commit()
