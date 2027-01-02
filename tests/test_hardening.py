@@ -1813,6 +1813,30 @@ class ProviderResilienceTests(unittest.TestCase):
         self.assertEqual(breaker.snapshot()["state"], "closed")
         self.assertEqual(breaker.snapshot()["consecutive_failures"], 0)
 
+    def test_stale_failure_cannot_cancel_a_newer_half_open_probe(self):
+        now = [0.0]
+        breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=10, clock=lambda: now[0])
+
+        stale_call = breaker.before_call()
+        breaker.record_failure(stale_call)
+        self.assertEqual(breaker.snapshot()["state"], "open")
+
+        now[0] = 10.0
+        active_probe = breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+
+        # A late non-transient outcome from the pre-open generation must not
+        # release the newer generation's exclusive half-open permit.
+        breaker.cancel_probe(stale_call)
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        with self.assertRaises(CircuitOpenError):
+            breaker.before_call()
+
+        breaker.cancel_probe(active_probe)
+        replacement_probe = breaker.before_call()
+        self.assertEqual(breaker.snapshot()["state"], "half_open")
+        breaker.cancel_probe(replacement_probe)
+
     def test_late_inflight_success_cannot_close_newer_open_or_half_open_circuit(self):
         now = [0.0]
         breaker = ProviderCircuitBreaker(failure_threshold=1, recovery_seconds=10, clock=lambda: now[0])

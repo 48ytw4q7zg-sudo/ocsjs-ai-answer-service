@@ -933,7 +933,7 @@ def _call_ai(prompt: str, max_tokens=None):
             raise
         except IncompleteResponseError:
             metrics.record_ai_failure('incomplete')
-            provider_breaker.cancel_probe()
+            provider_breaker.cancel_probe(permit)
             raise
         except (anthropic.APIStatusError, anthropic.APITimeoutError, anthropic.APIConnectionError,
                 anthropic.APIResponseValidationError) as exc:
@@ -947,7 +947,7 @@ def _call_ai(prompt: str, max_tokens=None):
             if transient:
                 provider_breaker.record_failure(permit)
             else:
-                provider_breaker.cancel_probe()
+                provider_breaker.cancel_probe(permit)
             category = _classify_api_error(exc)
             metrics.record_ai_failure(category)
             logger.warning("API call failed (attempt=%s, type=%s, status=%s, category=%s)",
@@ -956,7 +956,7 @@ def _call_ai(prompt: str, max_tokens=None):
                 raise
         except Exception:
             # Any unexpected non-transient exit must release a reserved half-open probe.
-            provider_breaker.cancel_probe()
+            provider_breaker.cancel_probe(permit)
             raise
         if attempt == 0:
             logger.warning("第 1 次调用无有效文本，1 秒后重试...")
